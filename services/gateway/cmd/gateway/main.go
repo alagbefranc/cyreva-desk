@@ -1,8 +1,10 @@
-// Command gateway runs the agent gateway with an in-memory store for local
-// development. It prints one enrolment token at start-up.
+// Command gateway runs the agent gateway. With DATABASE_URL set it uses
+// Postgres; without it, an in-memory store that prints one enrolment token
+// at start-up, for local development only.
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -16,9 +18,20 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:8443"
 	}
-	store := gateway.NewMemoryStore()
-	token := store.IssueToken("dev-clinic", time.Hour, time.Now())
-	log.Printf("development enrolment token (valid 1h): %s", token)
+	var store gateway.Store
+	if url := os.Getenv("DATABASE_URL"); url != "" {
+		pg, err := gateway.NewPGStore(context.Background(), url)
+		if err != nil {
+			log.Fatalf("database: %v", err)
+		}
+		defer pg.Close()
+		store = pg
+	} else {
+		mem := gateway.NewMemoryStore()
+		token := mem.IssueToken("dev-clinic", time.Hour, time.Now())
+		log.Printf("in-memory store; development enrolment token (valid 1h): %s", token)
+		store = mem
+	}
 
 	srv := &http.Server{
 		Addr:              addr,

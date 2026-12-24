@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -27,45 +29,21 @@ var (
 	ErrReplay        = errors.New("request already seen")
 )
 
-// Store is what the gateway needs from persistence. The in-memory
-// implementation below backs tests and local runs; production uses Postgres.
+// Store is what the gateway needs from persistence. PGStore is the real
+// one; MemoryStore backs unit tests and database-free local runs.
 type Store interface {
-	// RedeemToken atomically consumes a single-use token and returns its clinic.
-	RedeemToken(token string, now time.Time) (clinicID string, err error)
-	CreateDevice(d Device) error
-	Device(id string) (Device, error)
-	// RecordCheckin stores last-seen and rejects a nonce it has seen before.
-	RecordCheckin(deviceID, nonce string, now time.Time) error
-	// TakeCommands returns and removes the commands queued for a device.
-	TakeCommands(deviceID string) ([]protocol.Command, error)
+	// Enrol atomically consumes a single-use token and creates the device
+	// in the token's clinic. It returns the new device ID.
+	Enrol(ctx context.Context, token string, d Device) (string, error)
+	Device(ctx context.Context, id string) (Device, error)
+	// Checkin rejects a nonce it has seen before, records last-seen and the
+	// reported facts, and returns and removes the device's queued commands.
+	Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage) ([]protocol.Command, error)
 }
 
-type tokenRecord struct {
-	clinicID string
-	expires  time.Time
-	used     bool
-}
-
-type MemoryStore struct {
-	mu       sync.Mutex
-	tokens   map[string]*tokenRecord // keyed by sha256(token); raw tokens are never stored
-	devices  map[string]Device
-	nonces   map[string]time.Time
-	commands map[string][]protocol.Command
-}
-
-func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
-		tokens:   map[string]*tokenRecord{},
-		devices:  map[string]Device{},
-		nonces:   map[string]time.Time{},
-		commands: map[string][]protocol.Command{},
-	}
-}
-
-func hashToken(token string) string {
+func hashToken(token string) []byte {
 	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
+	return sum[:]
 }
 
 func randomID(prefix string) string {
@@ -76,34 +54,58 @@ func randomID(prefix string) string {
 	return prefix + hex.EncodeToString(b)
 }
 
+type tokenRecord struct {
+	clinicID string
+	expires  time.Time
+	used     bool
+}
+
+type MemoryStore struct {
+	Now func() time.Time
+
+	mu       sync.Mutex
+	tokens   map[string]*tokenRecord // keyed by token hash; raw tokens are never stored
+	devices  map[string]Device
+	nonces   map[string]time.Time
+	commands map[string][]protocol.Command
+	facts    map[string]map[string]json.RawMessage
+}
+
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{
+		Now:      time.Now,
+		tokens:   map[string]*tokenRecord{},
+		devices:  map[string]Device{},
+		nonces:   map[string]time.Time{},
+		commands: map[string][]protocol.Command{},
+		facts:    map[string]map[string]json.RawMessage{},
+	}
+}
+
 // IssueToken creates a single-use enrolment token for one clinic.
 func (s *MemoryStore) IssueToken(clinicID string, ttl time.Duration, now time.Time) string {
 	token := randomID("enr_")
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tokens[hashToken(token)] = &tokenRecord{clinicID: clinicID, expires: now.Add(ttl)}
+	s.tokens[string(hashToken(token))] = &tokenRecord{clinicID: clinicID, expires: now.Add(ttl)}
 	return token
 }
 
-func (s *MemoryStore) RedeemToken(token string, now time.Time) (string, error) {
+func (s *MemoryStore) Enrol(_ context.Context, token string, d Device) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.tokens[hashToken(token)]
-	if !ok || rec.used || !now.Before(rec.expires) {
+	rec, ok := s.tokens[string(hashToken(token))]
+	if !ok || rec.used || !s.Now().Before(rec.expires) {
 		return "", ErrTokenInvalid
 	}
 	rec.used = true
-	return rec.clinicID, nil
-}
-
-func (s *MemoryStore) CreateDevice(d Device) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	d.ID = randomID("dev_")
+	d.ClinicID = rec.clinicID
 	s.devices[d.ID] = d
-	return nil
+	return d.ID, nil
 }
 
-func (s *MemoryStore) Device(id string) (Device, error) {
+func (s *MemoryStore) Device(_ context.Context, id string) (Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.devices[id]
@@ -113,13 +115,14 @@ func (s *MemoryStore) Device(id string) (Device, error) {
 	return d, nil
 }
 
-func (s *MemoryStore) RecordCheckin(deviceID, nonce string, now time.Time) error {
+func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts map[string]json.RawMessage) ([]protocol.Command, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.devices[deviceID]
 	if !ok {
-		return ErrDeviceUnknown
+		return nil, ErrDeviceUnknown
 	}
+	now := s.Now()
 	// Nonces only need to outlive the signature validity window.
 	for k, seen := range s.nonces {
 		if now.Sub(seen) > 2*protocol.MaxClockSkew {
@@ -128,12 +131,20 @@ func (s *MemoryStore) RecordCheckin(deviceID, nonce string, now time.Time) error
 	}
 	key := deviceID + "/" + nonce
 	if _, dup := s.nonces[key]; dup {
-		return ErrReplay
+		return nil, ErrReplay
 	}
 	s.nonces[key] = now
 	d.LastSeen = now
 	s.devices[deviceID] = d
-	return nil
+	if s.facts[deviceID] == nil {
+		s.facts[deviceID] = map[string]json.RawMessage{}
+	}
+	for k, v := range facts {
+		s.facts[deviceID][k] = v
+	}
+	cmds := s.commands[deviceID]
+	delete(s.commands, deviceID)
+	return cmds, nil
 }
 
 // QueueCommand adds a command for a device to collect at its next check-in.
@@ -143,10 +154,13 @@ func (s *MemoryStore) QueueCommand(deviceID string, c protocol.Command) {
 	s.commands[deviceID] = append(s.commands[deviceID], c)
 }
 
-func (s *MemoryStore) TakeCommands(deviceID string) ([]protocol.Command, error) {
+// Facts returns the latest facts reported by a device.
+func (s *MemoryStore) Facts(deviceID string) map[string]json.RawMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cmds := s.commands[deviceID]
-	delete(s.commands, deviceID)
-	return cmds, nil
+	out := map[string]json.RawMessage{}
+	for k, v := range s.facts[deviceID] {
+		out[k] = v
+	}
+	return out
 }

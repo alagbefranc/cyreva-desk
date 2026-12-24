@@ -113,8 +113,9 @@ func (c *Client) Enrol(ctx context.Context, token, hostname, platform string) (*
 	return &Identity{DeviceID: resp.DeviceID, PrivateKey: priv}, nil
 }
 
-// Checkin sends one signed check-in and returns any queued commands.
-func (c *Client) Checkin(ctx context.Context, id *Identity) ([]protocol.Command, error) {
+// Checkin sends one signed check-in, reporting facts, and returns any
+// queued commands.
+func (c *Client) Checkin(ctx context.Context, id *Identity, facts map[string]json.RawMessage) ([]protocol.Command, error) {
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
@@ -122,6 +123,7 @@ func (c *Client) Checkin(ctx context.Context, id *Identity) ([]protocol.Command,
 	body, err := json.Marshal(protocol.CheckinRequest{
 		AgentVersion: Version,
 		Nonce:        hex.EncodeToString(nonce),
+		Facts:        facts,
 	})
 	if err != nil {
 		return nil, err

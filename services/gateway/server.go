@@ -9,12 +9,21 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"time"
 
 	"github.com/alagbefranc/cyreva-desk/internal/protocol"
 )
 
 const maxBodyBytes = 64 << 10
+
+const (
+	maxFacts    = 64
+	maxNonceLen = 64
+	maxHostname = 255
+)
+
+var factKey = regexp.MustCompile(`^[a-z0-9_.]{1,64}$`)
 
 var allowedPlatforms = map[string]bool{"windows": true, "macos": true, "linux": true}
 
@@ -71,28 +80,25 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "public_key must be a base64 ed25519 key")
 		return
 	}
-	if req.Hostname == "" || len(req.Hostname) > 255 || !allowedPlatforms[req.Platform] {
+	if req.Hostname == "" || len(req.Hostname) > maxHostname || !allowedPlatforms[req.Platform] {
 		fail(w, http.StatusBadRequest, "hostname or platform invalid")
 		return
 	}
 	// Validate everything else first so a bad request never burns the token.
-	clinicID, err := s.store.RedeemToken(req.Token, s.now())
-	if err != nil {
-		fail(w, http.StatusUnauthorized, "enrolment token rejected")
-		return
-	}
-	dev := Device{
-		ID:        randomID("dev_"),
-		ClinicID:  clinicID,
+	id, err := s.store.Enrol(r.Context(), req.Token, Device{
 		Hostname:  req.Hostname,
 		Platform:  req.Platform,
 		PublicKey: ed25519.PublicKey(pub),
+	})
+	if errors.Is(err, ErrTokenInvalid) {
+		fail(w, http.StatusUnauthorized, "enrolment token rejected")
+		return
 	}
-	if err := s.store.CreateDevice(dev); err != nil {
+	if err != nil {
 		fail(w, http.StatusInternalServerError, "could not enrol device")
 		return
 	}
-	writeJSON(w, http.StatusCreated, protocol.EnrolResponse{DeviceID: dev.ID})
+	writeJSON(w, http.StatusCreated, protocol.EnrolResponse{DeviceID: id})
 }
 
 func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +110,7 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	// cannot learn whether a device ID exists.
 	deny := func() { fail(w, http.StatusUnauthorized, "not authenticated") }
 
-	dev, err := s.store.Device(r.Header.Get(protocol.HeaderDeviceID))
+	dev, err := s.store.Device(r.Context(), r.Header.Get(protocol.HeaderDeviceID))
 	if err != nil {
 		deny()
 		return
@@ -116,19 +122,25 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req protocol.CheckinRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.Nonce == "" {
+	if err := json.Unmarshal(body, &req); err != nil || req.Nonce == "" || len(req.Nonce) > maxNonceLen {
 		fail(w, http.StatusBadRequest, "malformed request")
 		return
 	}
-	if err := s.store.RecordCheckin(dev.ID, req.Nonce, s.now()); err != nil {
-		if errors.Is(err, ErrReplay) {
-			deny()
-			return
-		}
-		fail(w, http.StatusInternalServerError, "check-in failed")
+	if len(req.Facts) > maxFacts {
+		fail(w, http.StatusBadRequest, "too many facts")
 		return
 	}
-	cmds, err := s.store.TakeCommands(dev.ID)
+	for k := range req.Facts {
+		if !factKey.MatchString(k) {
+			fail(w, http.StatusBadRequest, "invalid fact name")
+			return
+		}
+	}
+	cmds, err := s.store.Checkin(r.Context(), dev.ID, req.Nonce, req.Facts)
+	if errors.Is(err, ErrReplay) || errors.Is(err, ErrDeviceUnknown) {
+		deny()
+		return
+	}
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "check-in failed")
 		return

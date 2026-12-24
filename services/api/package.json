@@ -1,0 +1,18 @@
+{
+  "name": "@cyreva/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "vitest run",
+    "start": "node --experimental-strip-types src/server.ts"
+  },
+  "dependencies": {
+    "@cyreva/db": "workspace:*",
+    "@cyreva/policy-engine": "workspace:*",
+    "fastify": "^5.2.0",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": { "@types/pg": "^8.11.0" }
+}

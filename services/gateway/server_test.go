@@ -66,7 +66,7 @@ func TestEnrolAndCheckin(t *testing.T) {
 	f := setup(t)
 	id := f.enrol(t)
 
-	dev, err := f.store.Device(id.DeviceID)
+	dev, err := f.store.Device(context.Background(), id.DeviceID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestEnrolAndCheckin(t *testing.T) {
 	}
 
 	f.store.QueueCommand(id.DeviceID, protocol.Command{ID: "c1", Action: "device.isolate"})
-	cmds, err := f.client.Checkin(context.Background(), id)
+	cmds, err := f.client.Checkin(context.Background(), id, nil)
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
 	}
@@ -83,11 +83,11 @@ func TestEnrolAndCheckin(t *testing.T) {
 		t.Fatalf("unexpected commands: %+v", cmds)
 	}
 	// Commands are delivered once.
-	cmds, err = f.client.Checkin(context.Background(), id)
+	cmds, err = f.client.Checkin(context.Background(), id, nil)
 	if err != nil || len(cmds) != 0 {
 		t.Fatalf("second checkin: %v %+v", err, cmds)
 	}
-	if dev, _ = f.store.Device(id.DeviceID); dev.LastSeen.IsZero() {
+	if dev, _ = f.store.Device(context.Background(), id.DeviceID); dev.LastSeen.IsZero() {
 		t.Fatal("last seen not recorded")
 	}
 }
@@ -189,7 +189,23 @@ func TestIdentityRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.client.Checkin(context.Background(), loaded); err != nil {
+	if _, err := f.client.Checkin(context.Background(), loaded, nil); err != nil {
 		t.Fatalf("checkin with reloaded identity: %v", err)
+	}
+}
+
+func TestCheckinStoresFactsAndValidatesThem(t *testing.T) {
+	f := setup(t)
+	id := f.enrol(t)
+	facts := map[string]json.RawMessage{"disk.encryption": json.RawMessage(`"on"`)}
+	if _, err := f.client.Checkin(context.Background(), id, facts); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(f.store.Facts(id.DeviceID)["disk.encryption"]); got != `"on"` {
+		t.Fatalf("fact not stored: %q", got)
+	}
+	bad := map[string]json.RawMessage{"Bad Key; drop table": json.RawMessage(`1`)}
+	if _, err := f.client.Checkin(context.Background(), id, bad); err == nil {
+		t.Fatal("invalid fact name accepted")
 	}
 }

@@ -1,5 +1,6 @@
 // Command cyreva-agent enrols this device on first run, then checks in on an
-// interval. It does not execute commands yet; it only logs what it receives.
+// interval, reporting inventory each time. It does not execute commands yet;
+// it only logs what it receives.
 package main
 
 import (
@@ -10,18 +11,10 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"runtime"
 	"time"
 
 	"github.com/alagbefranc/cyreva-desk/agent"
 )
-
-func platform() string {
-	if runtime.GOOS == "darwin" {
-		return "macos"
-	}
-	return runtime.GOOS
-}
 
 func main() {
 	gatewayURL := flag.String("gateway", "http://127.0.0.1:8443", "agent gateway URL")
@@ -41,7 +34,7 @@ func main() {
 			log.Fatal("not enrolled: pass -enrol-token")
 		}
 		host, _ := os.Hostname()
-		if id, err = client.Enrol(ctx, *token, host, platform()); err != nil {
+		if id, err = client.Enrol(ctx, *token, host, agent.Platform()); err != nil {
 			log.Fatalf("enrolment failed: %v", err)
 		}
 		if err = id.Save(*identityPath); err != nil {
@@ -53,11 +46,14 @@ func main() {
 	}
 
 	for {
-		cmds, err := client.Checkin(ctx, id)
+		cmds, err := client.Checkin(ctx, id, agent.Collect(ctx))
 		if err != nil {
 			log.Printf("check-in failed: %v", err)
 		} else {
 			log.Printf("checked in; %d command(s) received", len(cmds))
+			for _, c := range cmds {
+				log.Printf("command %s: %s (not executed: executor not built yet)", c.ID, c.Action)
+			}
 		}
 		if *once {
 			if err != nil {

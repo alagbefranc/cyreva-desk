@@ -209,3 +209,41 @@ describe("audit log", () => {
     expect(Number(r.v)).toBe(1);
   });
 });
+
+describe("clinic row permissions", () => {
+  it("a clinic-scoped caller can set its own kill switch but not another clinic's", async () => {
+    await withScope(db, { clinicId: ids.clinicA }, async (c) => {
+      const own = await c.query("update clinics set ai_kill_switch = true where id = $1", [ids.clinicA]);
+      expect(own.rowCount).toBe(1);
+      const other = await c.query("update clinics set ai_kill_switch = true where id = $1", [ids.clinicB]);
+      expect(other.rowCount).toBe(0);
+    });
+  });
+
+  it("no caller can move a clinic to another provider", async () => {
+    await expect(
+      withScope(db, { clinicId: ids.clinicA }, (c) =>
+        c.query("update clinics set provider_id = $1 where id = $2", [ids.provB, ids.clinicA]),
+      ),
+    ).rejects.toThrow(/permission denied/);
+  });
+
+  it("the application role cannot read or write API tokens or the global kill switch", async () => {
+    await expect(
+      withScope(db, { providerId: ids.provA }, (c) => c.query("select * from api_tokens")),
+    ).rejects.toThrow(/permission denied/);
+    await expect(
+      withScope(db, { providerId: ids.provA }, (c) =>
+        c.query("update platform_settings set ai_kill_switch = false"),
+      ),
+    ).rejects.toThrow(/permission denied/);
+  });
+
+  it("the application role cannot call the gateway functions", async () => {
+    await expect(
+      withScope(db, { providerId: ids.provA }, (c) =>
+        c.query("select gateway_checkin(gen_random_uuid(), 'n', '{}')"),
+      ),
+    ).rejects.toThrow(/permission denied/);
+  });
+});

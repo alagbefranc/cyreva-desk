@@ -12,6 +12,10 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   and repeated nonces.
 - Commands are typed and allow-listed. There is no remote shell.
 - All authentication failures get the same response.
+- The gateway connects to Postgres as `cyreva_gateway`, a role with no table
+  access. It can only call `gateway_enrol`, `gateway_device` and
+  `gateway_checkin`, so a compromised gateway cannot read clinic data or
+  queue commands.
 
 ## Before pilot
 
@@ -20,6 +24,5 @@ Status: accepted for the skeleton; items marked "before pilot" are open
 - Move the private key from a file into the TPM (Windows) or Secure Enclave
   (macOS).
 - Sign commands server-side so a compromised gateway cannot issue them.
-- Postgres-backed store in place of the in-memory one.
 - Signed, staged self-update with rollback.
 - Independent security review of agent and gateway.

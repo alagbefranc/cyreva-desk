@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,10 +42,10 @@ export type Scope = { clinicId: string } | { providerId: string };
  * Runs fn in a transaction as the unprivileged application role, scoped to
  * one clinic or one provider. The scope lasts only for the transaction.
  */
-export async function withScope<T>(
-  client: pg.Client,
+export async function withScope<C extends pg.ClientBase, T>(
+  client: C,
   scope: Scope,
-  fn: (client: pg.Client) => Promise<T>,
+  fn: (client: C) => Promise<T>,
 ): Promise<T> {
   await client.query("begin");
   try {
@@ -61,4 +62,42 @@ export async function withScope<T>(
     await client.query("rollback");
     throw err;
   }
+}
+
+export function hashToken(token: string): Buffer {
+  return createHash("sha256").update(token).digest();
+}
+
+export function newToken(prefix: string): string {
+  return prefix + randomBytes(24).toString("base64url");
+}
+
+export interface ApiTokenSpec {
+  kind: "ai_operator" | "technician" | "manager";
+  principalId: string;
+  providerId?: string;
+  clinicId?: string;
+  expiresAt?: Date;
+}
+
+/**
+ * Creates an API bearer token. Needs a privileged connection: the
+ * application role cannot write api_tokens. The raw token is returned once
+ * and only its hash is stored.
+ */
+export async function issueApiToken(admin: pg.ClientBase, spec: ApiTokenSpec): Promise<string> {
+  const token = newToken("cyr_");
+  await admin.query(
+    `insert into api_tokens (token_hash, principal_kind, principal_id, provider_id, clinic_id, expires_at)
+     values ($1, $2, $3, $4, $5, $6)`,
+    [
+      hashToken(token),
+      spec.kind,
+      spec.principalId,
+      spec.providerId ?? null,
+      spec.clinicId ?? null,
+      spec.expiresAt ?? null,
+    ],
+  );
+  return token;
 }

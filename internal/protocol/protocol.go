@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"time"
@@ -36,6 +37,8 @@ type CheckinRequest struct {
 	AgentVersion string `json:"agent_version"`
 	// Nonce makes each check-in unique so a captured one cannot be replayed.
 	Nonce string `json:"nonce"`
+	// Facts are inventory and posture observations, keyed by name.
+	Facts map[string]json.RawMessage `json:"facts,omitempty"`
 }
 
 // Command is one allow-listed, typed action for the agent to perform.
