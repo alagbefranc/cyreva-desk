@@ -1,0 +1,14 @@
+{
+  "name": "@cyreva/db",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "vitest run",
+    "migrate": "node --experimental-strip-types src/cli.ts"
+  },
+  "dependencies": { "pg": "^8.13.0" },
+  "devDependencies": { "@types/pg": "^8.11.0" }
+}
