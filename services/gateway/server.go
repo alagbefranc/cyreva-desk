@@ -18,9 +18,11 @@ import (
 const maxBodyBytes = 64 << 10
 
 const (
-	maxFacts    = 64
-	maxNonceLen = 64
-	maxHostname = 255
+	maxFacts        = 64
+	maxFactValueLen = 1024
+	maxAcks         = 256
+	maxNonceLen     = 64
+	maxHostname     = 255
 )
 
 var factKey = regexp.MustCompile(`^[a-z0-9_.]{1,64}$`)
@@ -84,6 +86,14 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "hostname or platform invalid")
 		return
 	}
+	// Proof of possession: the request must be signed with the key being
+	// enrolled, so nobody can register a public key they do not hold.
+	if err := protocol.Verify(ed25519.PublicKey(pub), "", r.Method, r.URL.Path,
+		r.Header.Get(protocol.HeaderTimestamp), r.Header.Get(protocol.HeaderSignature),
+		body, s.now()); err != nil {
+		fail(w, http.StatusUnauthorized, "enrolment request is not signed with the enrolled key")
+		return
+	}
 	// Validate everything else first so a bad request never burns the token.
 	id, err := s.store.Enrol(r.Context(), req.Token, Device{
 		Hostname:  req.Hostname,
@@ -92,6 +102,10 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, ErrTokenInvalid) {
 		fail(w, http.StatusUnauthorized, "enrolment token rejected")
+		return
+	}
+	if errors.Is(err, ErrKeyInUse) {
+		fail(w, http.StatusConflict, "public key already enrolled")
 		return
 	}
 	if err != nil {
@@ -115,7 +129,7 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	if err := protocol.Verify(dev.PublicKey, r.Method, r.URL.Path,
+	if err := protocol.Verify(dev.PublicKey, dev.ID, r.Method, r.URL.Path,
 		r.Header.Get(protocol.HeaderTimestamp), r.Header.Get(protocol.HeaderSignature),
 		body, s.now()); err != nil {
 		deny()
@@ -130,13 +144,28 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "too many facts")
 		return
 	}
-	for k := range req.Facts {
-		if !factKey.MatchString(k) {
-			fail(w, http.StatusBadRequest, "invalid fact name")
+	for k, v := range req.Facts {
+		if !factKey.MatchString(k) || len(v) > maxFactValueLen {
+			fail(w, http.StatusBadRequest, "invalid fact name or oversized value")
 			return
 		}
 	}
-	cmds, err := s.store.Checkin(r.Context(), dev.ID, req.Nonce, req.Facts)
+	if len(req.Acks) > maxAcks {
+		fail(w, http.StatusBadRequest, "too many acknowledgements")
+		return
+	}
+	for _, a := range req.Acks {
+		if a == "" || len(a) > 64 {
+			fail(w, http.StatusBadRequest, "invalid acknowledgement")
+			return
+		}
+	}
+	cmds, err := s.store.Checkin(r.Context(), dev.ID, req.Nonce, req.Facts, req.Acks)
+	if errors.Is(err, ErrTooOften) {
+		w.Header().Set("Retry-After", "10")
+		fail(w, http.StatusTooManyRequests, "checking in too often")
+		return
+	}
 	if errors.Is(err, ErrReplay) || errors.Is(err, ErrDeviceUnknown) {
 		deny()
 		return

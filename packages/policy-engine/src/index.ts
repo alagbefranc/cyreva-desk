@@ -54,7 +54,7 @@ export type Requester = "ai_operator" | "technician" | "manager";
 /** A manager's recorded approval of one specific tier 3 action. */
 export interface Approval {
   readonly approverId: string;
-  readonly approverRole: "manager" | "technician" | "ai_operator";
+  readonly approverRole: "manager" | "staff" | "technician" | "ai_operator";
   readonly clinicId: string;
   readonly action: string;
   readonly targetId: string;

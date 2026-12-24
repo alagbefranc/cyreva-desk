@@ -136,6 +136,7 @@ describe("tier 3", () => {
     ["wrong action", { action: "account.delete" }],
     ["wrong clinic", { clinicId: "clinic-b" }],
     ["non-manager approver", { approverRole: "technician" as const }],
+    ["a staff user holding a manager token", { approverRole: "staff" as const }],
     ["AI approving itself", { approverRole: "ai_operator" as const }],
     ["expired", { approvedAt: new Date(NOW.getTime() - 16 * 60_000) }],
     ["future dated", { approvedAt: new Date(NOW.getTime() + 60_000) }],

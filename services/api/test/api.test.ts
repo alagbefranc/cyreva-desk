@@ -48,6 +48,21 @@ function call(token: string, method: "GET" | "POST" | "PUT", url: string, body?:
 const act = (token: string, clinicId: string, action: string, targetId: string) =>
   call(token, "POST", `/v1/clinics/${clinicId}/actions`, { action, targetId });
 
+/** Approves the way a real client does: reads the request, then sends back what it saw. */
+async function approve(token: string, clinicId: string, actionId: string, override: object = {}) {
+  const rows = await q<{ action: string; target_id: string; params: Record<string, string> }>(
+    "select action, target_id, params from action_requests where id = $1",
+    [actionId],
+  );
+  const row = rows[0]!;
+  return call(token, "POST", `/v1/clinics/${clinicId}/actions/${actionId}/approve`, {
+    action: row.action,
+    targetId: row.target_id,
+    params: row.params,
+    ...override,
+  });
+}
+
 const grant = (clinicId: string, action: string, granted = true) =>
   call(t.tech, "PUT", `/v1/clinics/${clinicId}/autonomy/${action}`, { granted });
 
@@ -85,9 +100,9 @@ beforeAll(async () => {
     t.ai = await issueApiToken(c, { kind: "ai_operator", principalId: "ai", providerId: prov });
     t.tech = await issueApiToken(c, { kind: "technician", principalId: "tech-1", providerId: prov });
     t.techOther = await issueApiToken(c, { kind: "technician", principalId: "tech-x", providerId: prov2 });
-    t.mgrA = await issueApiToken(c, { kind: "manager", principalId: mgrAId, clinicId: clinic.a });
-    t.mgrA2 = await issueApiToken(c, { kind: "manager", principalId: mgrA2Id, clinicId: clinic.a });
-    t.mgrB = await issueApiToken(c, { kind: "manager", principalId: mgrBId, clinicId: clinic.b });
+    t.mgrA = await issueApiToken(c, { kind: "manager", userId: mgrAId, clinicId: clinic.a });
+    t.mgrA2 = await issueApiToken(c, { kind: "manager", userId: mgrA2Id, clinicId: clinic.a });
+    t.mgrB = await issueApiToken(c, { kind: "manager", userId: mgrBId, clinicId: clinic.b });
     t.revoked = await issueApiToken(c, { kind: "technician", principalId: "gone", providerId: prov });
     await c.query("update api_tokens set revoked_at = now() where principal_id = 'gone'");
     t.expired = await issueApiToken(c, {
@@ -189,20 +204,20 @@ describe("tier 3 approval", () => {
     const req = await act(t.ai, clinic.a, "device.wipe", dev);
     expect(req.json()).toMatchObject({ outcome: "require_approval", status: "pending_approval" });
     expect(await q("select 1 from commands where target_id = $1", [dev])).toEqual([]);
-    const url = `/v1/clinics/${clinic.a}/actions/${req.json().id}/approve`;
+    const id: string = req.json().id;
 
-    expect((await call(t.ai, "POST", url)).statusCode).toBe(403);
-    expect((await call(t.tech, "POST", url)).statusCode).toBe(403);
-    expect((await call(t.mgrB, "POST", url)).statusCode).toBe(404);
+    expect((await approve(t.ai, clinic.a, id)).statusCode).toBe(403);
+    expect((await approve(t.tech, clinic.a, id)).statusCode).toBe(403);
+    expect((await approve(t.mgrB, clinic.a, id)).statusCode).toBe(404);
     expect(await q("select 1 from commands where target_id = $1", [dev])).toEqual([]);
 
-    expect((await call(t.mgrA, "POST", url)).statusCode).toBe(200);
-    expect((await call(t.mgrA, "POST", url)).statusCode).toBe(409);
+    expect((await approve(t.mgrA, clinic.a, id)).statusCode).toBe(200);
+    expect((await approve(t.mgrA, clinic.a, id)).statusCode).toBe(409);
     const cmds = await q("select action from commands where target_id = $1", [dev]);
     expect(cmds).toEqual([{ action: "device.wipe" }]);
     const appr = await q<{ approver_id: string }>(
       "select approver_id from action_approvals where action_request_id = $1",
-      [req.json().id],
+      [id],
     );
     expect(appr).toEqual([{ approver_id: mgrAId }]);
   });
@@ -210,23 +225,104 @@ describe("tier 3 approval", () => {
   it("a manager cannot approve their own request, but another manager can", async () => {
     const dev = await newDevice(clinic.a, "pc-own");
     const req = await act(t.mgrA, clinic.a, "device.wipe", dev);
-    const url = `/v1/clinics/${clinic.a}/actions/${req.json().id}/approve`;
-    expect((await call(t.mgrA, "POST", url)).statusCode).toBe(409);
+    expect((await approve(t.mgrA, clinic.a, req.json().id)).statusCode).toBe(409);
     expect(await q("select 1 from commands where target_id = $1", [dev])).toEqual([]);
-    expect((await call(t.mgrA2, "POST", url)).statusCode).toBe(200);
+    expect((await approve(t.mgrA2, clinic.a, req.json().id)).statusCode).toBe(200);
+  });
+
+  it("shows the manager the parameters and refuses an approval that does not match them", async () => {
+    const req = await call(t.ai, "POST", `/v1/clinics/${clinic.a}/actions`, {
+      action: "data.delete",
+      targetId: clinic.a,
+      params: { scope: "all_patient_records" },
+    });
+    const id: string = req.json().id;
+    const list = await call(t.mgrA, "GET", `/v1/clinics/${clinic.a}/actions`);
+    const shown = (list.json().actions as { id: string; params: unknown }[]).find((x) => x.id === id);
+    expect(shown?.params).toEqual({ scope: "all_patient_records" });
+
+    for (const wrong of [{ params: {} }, { params: { scope: "old_logs" } }, { action: "device.wipe" }, { targetId: "x" }]) {
+      expect((await approve(t.mgrA, clinic.a, id, wrong)).statusCode, JSON.stringify(wrong)).toBe(409);
+    }
+    const noBody = await call(t.mgrA, "POST", `/v1/clinics/${clinic.a}/actions/${id}/approve`);
+    expect(noBody.statusCode).toBe(400);
+    expect(await q("select 1 from commands where action_request_id = $1", [id])).toEqual([]);
+
+    expect((await approve(t.mgrA, clinic.a, id)).statusCode).toBe(200);
+    const audited = await q<{ detail: { params?: unknown } }>(
+      "select detail from audit_log where event in ('action.requested', 'action.approved') and detail->>'request_id' = $1",
+      [id],
+    );
+    expect(audited.length).toBe(2);
+    for (const a of audited) expect(a.detail.params).toEqual({ scope: "all_patient_records" });
+  });
+
+  it("a disabled or demoted manager cannot approve, even with a token issued earlier", async () => {
+    const userId = await newUser(clinic.a, "leaver@a.test");
+    const c = await pool.connect();
+    const token = await issueApiToken(c, { kind: "manager", userId, clinicId: clinic.a });
+    c.release();
+    const dev = await newDevice(clinic.a, "pc-leaver");
+    const req = await act(t.tech, clinic.a, "device.wipe", dev);
+
+    await pool.query("update users set status = 'disabled' where id = $1", [userId]);
+    expect((await approve(token, clinic.a, req.json().id)).statusCode).toBe(401);
+    await pool.query("update users set status = 'active', role = 'staff' where id = $1", [userId]);
+    expect((await approve(token, clinic.a, req.json().id)).statusCode).toBe(401);
+    expect(await q("select 1 from commands where target_id = $1", [dev])).toEqual([]);
+  });
+});
+
+describe("input handling", () => {
+  it("stores the canonical target ID whatever letter case the caller used", async () => {
+    const dev = await newDevice(clinic.a, "pc-case");
+    const r = await act(t.tech, clinic.a, "device.restart", dev.toUpperCase());
+    expect(r.statusCode).toBe(201);
+    const cmds = await q<{ target_id: string }>("select target_id from commands where action_request_id = $1", [
+      r.json().id,
+    ]);
+    expect(cmds).toEqual([{ target_id: dev }]);
+  });
+
+  it.each([null, "false", 0, "true", 1])("refuses %j as a kill switch value instead of coercing it", async (v) => {
+    const r = await call(t.tech, "PUT", `/v1/clinics/${clinic.a}/ai-kill-switch`, { on: v });
+    expect(r.statusCode).toBe(400);
+  });
+
+  it("refuses coerced values for autonomy grants", async () => {
+    const r = await call(t.tech, "PUT", `/v1/clinics/${clinic.a}/autonomy/device.lock`, { granted: "true" });
+    expect(r.statusCode).toBe(400);
+  });
+
+  it("rejects control characters and broken Unicode with 400, not 500", async () => {
+    const bodies = [
+      { action: "message.block_sender", targetId: "a\u0000b" },
+      { action: "message.block_sender", targetId: "ok", params: { note: "x\u0000" } },
+      { action: "message.block_sender", targetId: "bad\ud800" },
+      { action: "device\u0000", targetId: "x" },
+    ];
+    for (const b of bodies) {
+      const r = await call(t.tech, "POST", `/v1/clinics/${clinic.a}/actions`, b);
+      expect(r.statusCode, JSON.stringify(b)).toBe(400);
+    }
+  });
+
+  it("serves the health check without a token, with or without a query string", async () => {
+    expect((await call("", "GET", "/healthz")).statusCode).toBe(204);
+    expect((await call("", "GET", "/healthz?probe=1")).statusCode).toBe(204);
+    expect((await call("", "GET", "/healthz/../v1/clinics")).statusCode).toBe(401);
+    expect((await call("", "GET", "/nope")).statusCode).toBe(401);
   });
 });
 
 describe("request bodies", () => {
-  it("accepts an approval sent as JSON with an empty body", async () => {
-    const dev = await newDevice(clinic.a, "pc-empty-body");
-    const req = await act(t.tech, clinic.a, "device.wipe", dev);
+  it("answers an empty JSON body with 400 rather than a parser error", async () => {
     const r = await app.inject({
       method: "POST",
-      url: `/v1/clinics/${clinic.a}/actions/${req.json().id}/approve`,
-      headers: { authorization: `Bearer ${t.mgrA}`, "content-type": "application/json" },
+      url: `/v1/clinics/${clinic.a}/actions`,
+      headers: { authorization: `Bearer ${t.tech}`, "content-type": "application/json" },
     });
-    expect(r.statusCode).toBe(200);
+    expect(r.statusCode).toBe(400);
   });
 
   it("rejects malformed JSON and unexpected fields with 400", async () => {
@@ -256,12 +352,52 @@ describe("kill switch", () => {
     expect(on.statusCode).toBe(200);
 
     expect((await act(t.ai, clinic.b, "device.restart", dev)).json()).toMatchObject({ outcome: "deny" });
-    const approve = await call(t.mgrB, "POST", `/v1/clinics/${clinic.b}/actions/${wipe.json().id}/approve`);
-    expect(approve.statusCode).toBe(409);
+    expect((await approve(t.mgrB, clinic.b, wipe.json().id)).statusCode).toBe(409);
     expect((await act(t.tech, clinic.b, "device.restart", dev)).json()).toMatchObject({ outcome: "execute" });
 
     await call(t.mgrB, "PUT", `/v1/clinics/${clinic.b}/ai-kill-switch`, { on: false });
     expect((await act(t.ai, clinic.b, "device.restart", dev)).json()).toMatchObject({ outcome: "execute" });
+  });
+
+  it("withdraws AI commands that are still queued, and leaves a technician's alone", async () => {
+    const dev = await newDevice(clinic.b, "pc-queued");
+    await grant(clinic.b, "device.lock");
+    const ai = await act(t.ai, clinic.b, "device.lock", dev);
+    const tech = await act(t.tech, clinic.b, "device.restart", dev);
+    expect(ai.json().status).toBe("dispatched");
+
+    const on = await call(t.mgrB, "PUT", `/v1/clinics/${clinic.b}/ai-kill-switch`, { on: true });
+    expect(on.json().cancelledCommands).toBeGreaterThanOrEqual(1);
+    const status = async (id: string) =>
+      (await q<{ status: string }>("select status from commands where action_request_id = $1", [id]))[0]!.status;
+    expect(await status(ai.json().id)).toBe("cancelled");
+    expect(await status(tech.json().id)).toBe("queued");
+    const req = await q<{ status: string }>("select status from action_requests where id = $1", [ai.json().id]);
+    expect(req[0]!.status).toBe("cancelled");
+    await call(t.mgrB, "PUT", `/v1/clinics/${clinic.b}/ai-kill-switch`, { on: false });
+  });
+
+  it("is seen by a request that was already waiting when it was switched on", async () => {
+    const c = (
+      await q<{ id: string }>(
+        `insert into clinics (provider_id, name, jurisdiction)
+         select provider_id, 'Waiting', 'CA-MB' from clinics where id = $1 returning id`,
+        [clinic.a],
+      )
+    )[0]!.id;
+    await grant(c, "device.restart");
+    const dev = await newDevice(c, "pc-wait");
+    // Hold the clinic's decision lock, as a slow in-flight decision would.
+    const holder = await pool.connect();
+    await holder.query("begin");
+    await holder.query("select pg_advisory_xact_lock(hashtextextended($1, 1))", [c]);
+    const waiting = act(t.ai, c, "device.restart", dev);
+    await new Promise((r) => setTimeout(r, 150));
+    const on = await call(t.tech, "PUT", `/v1/clinics/${c}/ai-kill-switch`, { on: true });
+    expect(on.statusCode).toBe(200); // the switch itself never waits for the lock
+    await holder.query("commit");
+    holder.release();
+    expect((await waiting).json()).toMatchObject({ outcome: "deny" });
   });
 });
 

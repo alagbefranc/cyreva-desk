@@ -22,9 +22,9 @@ the decision is to run it, a command is queued; the gateway hands it to the
 device at its next check-in. Irreversible actions wait for a manager's
 approval first. Every step is written to the audit log.
 
-Not built yet: the agent does not execute the commands it receives; tier 2
-actions do not yet lapse when unconfirmed; human sign-in (API callers use
-bearer tokens); the web apps, AI operator, integrations, ticketing,
+Not built yet: the agent acknowledges commands but does not execute them;
+tier 2 actions do not yet lapse when unconfirmed; human sign-in (API callers
+use bearer tokens); the web apps, AI operator, integrations, ticketing,
 detections and cloud infrastructure.
 
 ## Running the checks
@@ -38,6 +38,9 @@ export TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
 pnpm typecheck
 pnpm test        # policy engine and database isolation tests
 pnpm test:go     # gateway and agent
+
+# end to end, with the real API, gateway and agent, against an EMPTY database
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cyreva_smoke scripts/smoke.sh
 ```
 
 ## Running it locally
@@ -48,7 +51,8 @@ pnpm --filter @cyreva/db bootstrap      # migrates; prints a clinic ID and three
 pnpm --filter @cyreva/api start         # core API on :8080
 go run ./services/gateway/cmd/gateway   # agent gateway on :8443
 
-# as the manager: create an enrolment token, then enrol this machine
+# as the manager: create an enrolment token, then enrol this machine.
+# scripts/smoke.sh shows the full sequence, including an approved wipe.
 curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
   http://127.0.0.1:8080/v1/clinics/$CLINIC_ID/enrolment-tokens
 go run ./agent/cmd/cyreva-agent -enrol-token <token> -once

@@ -32,7 +32,7 @@ try {
         clinicId,
         aiOperatorToken: await issueApiToken(db, { kind: "ai_operator", principalId: "ai", providerId }),
         technicianToken: await issueApiToken(db, { kind: "technician", principalId: "tech-1", providerId }),
-        managerToken: await issueApiToken(db, { kind: "manager", principalId: managerId, clinicId }),
+        managerToken: await issueApiToken(db, { kind: "manager", userId: managerId, clinicId }),
       },
       null,
       2,

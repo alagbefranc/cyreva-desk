@@ -15,12 +15,19 @@ commands.
   a fresh approval from a clinic manager that matches the exact clinic,
   action and target. No autonomy setting can lower this. The requester
   cannot approve their own request.
+- The approver sends back the action, target and parameters they were shown;
+  the stored request is dispatched only if all three match. The approver's
+  role and status are read from the users table at approval time, and a
+  manager token stops working once its user is disabled or demoted.
 - Tier 1 and 2 run automatically only for action types that have been
   granted autonomy for that clinic; otherwise they are in shadow mode.
 - The AI is limited in how many distinct devices or accounts it can touch
   per clinic per hour. Past the limit it pauses and a person is paged.
 - A kill switch (global or per clinic) puts the AI in notify-only mode.
-  People can still act.
+  People can still act. Turning the clinic switch on also cancels AI
+  commands not yet confirmed delivered, and while either switch is on the
+  gateway holds back any AI-requested command. A command already handed to
+  a device cannot be recalled; the audit entry records which ones those were.
 - The engine is a pure function of structured inputs. It never reads ticket
   text, email text or model output other than the typed request.
 

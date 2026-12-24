@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -31,22 +34,36 @@ func setup(t *testing.T) *fixture {
 	return &fixture{store: store, srv: srv, client: agent.NewClient(srv.URL)}
 }
 
+func (f *fixture) token() string {
+	return f.store.IssueToken("clinic-a", time.Hour, time.Now())
+}
+
+func enrolWith(t *testing.T, c *agent.Client, token, host, platform string) (*agent.Identity, error) {
+	t.Helper()
+	id, err := agent.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, c.Enrol(context.Background(), id, token, host, platform)
+}
+
 func (f *fixture) enrol(t *testing.T) *agent.Identity {
 	t.Helper()
-	token := f.store.IssueToken("clinic-a", time.Hour, time.Now())
-	id, err := f.client.Enrol(context.Background(), token, "front-desk-1", "windows")
+	id, err := enrolWith(t, f.client, f.token(), "front-desk-1", "windows")
 	if err != nil {
 		t.Fatalf("enrol: %v", err)
 	}
 	return id
 }
 
-// rawCheckin sends a check-in with full control over signing inputs.
-func (f *fixture) rawCheckin(t *testing.T, deviceID string, key ed25519.PrivateKey, body []byte, at time.Time, signedBody []byte) int {
+// rawPost sends a request with full control over what is signed.
+func rawPost(t *testing.T, url, path, deviceHeader, signedDevice string, key ed25519.PrivateKey, body, signedBody []byte, at time.Time) int {
 	t.Helper()
-	ts, sig := protocol.Sign(key, http.MethodPost, "/v1/checkin", signedBody, at)
-	req, _ := http.NewRequest(http.MethodPost, f.srv.URL+"/v1/checkin", bytes.NewReader(body))
-	req.Header.Set(protocol.HeaderDeviceID, deviceID)
+	ts, sig := protocol.Sign(key, signedDevice, http.MethodPost, path, signedBody, at)
+	req, _ := http.NewRequest(http.MethodPost, url+path, bytes.NewReader(body))
+	if deviceHeader != "" {
+		req.Header.Set(protocol.HeaderDeviceID, deviceHeader)
+	}
 	req.Header.Set(protocol.HeaderTimestamp, ts)
 	req.Header.Set(protocol.HeaderSignature, sig)
 	resp, err := http.DefaultClient.Do(req)
@@ -65,41 +82,104 @@ func checkinBody(nonce string) []byte {
 func TestEnrolAndCheckin(t *testing.T) {
 	f := setup(t)
 	id := f.enrol(t)
+	ctx := context.Background()
 
-	dev, err := f.store.Device(context.Background(), id.DeviceID)
+	dev, err := f.store.Device(ctx, id.DeviceID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if dev.ClinicID != "clinic-a" || dev.Hostname != "front-desk-1" {
 		t.Fatalf("device recorded wrongly: %+v", dev)
 	}
-
-	f.store.QueueCommand(id.DeviceID, protocol.Command{ID: "c1", Action: "device.isolate"})
-	cmds, err := f.client.Checkin(context.Background(), id, nil)
-	if err != nil {
+	if _, err := f.client.Checkin(ctx, id, nil, nil); err != nil {
 		t.Fatalf("checkin: %v", err)
 	}
-	if len(cmds) != 1 || cmds[0].Action != "device.isolate" {
-		t.Fatalf("unexpected commands: %+v", cmds)
-	}
-	// Commands are delivered once.
-	cmds, err = f.client.Checkin(context.Background(), id, nil)
-	if err != nil || len(cmds) != 0 {
-		t.Fatalf("second checkin: %v %+v", err, cmds)
-	}
-	if dev, _ = f.store.Device(context.Background(), id.DeviceID); dev.LastSeen.IsZero() {
+	if dev, _ = f.store.Device(ctx, id.DeviceID); dev.LastSeen.IsZero() {
 		t.Fatal("last seen not recorded")
 	}
 }
 
-func TestEnrolTokenIsSingleUse(t *testing.T) {
+func TestCommandIsRedeliveredUntilAcknowledged(t *testing.T) {
 	f := setup(t)
-	token := f.store.IssueToken("clinic-a", time.Hour, time.Now())
-	if _, err := f.client.Enrol(context.Background(), token, "pc-1", "windows"); err != nil {
+	id := f.enrol(t)
+	ctx := context.Background()
+	now := time.Now()
+	f.store.Now = func() time.Time { return now }
+	f.store.QueueCommand(id.DeviceID, protocol.Command{ID: "c1", Action: "device.isolate"})
+
+	cmds, _ := f.client.Checkin(ctx, id, nil, nil)
+	if len(cmds) != 1 || cmds[0].ID != "c1" {
+		t.Fatalf("first hand-over: %+v", cmds)
+	}
+	// Within the lease it is not repeated.
+	if cmds, _ = f.client.Checkin(ctx, id, nil, nil); len(cmds) != 0 {
+		t.Fatalf("repeated inside lease: %+v", cmds)
+	}
+	// The response was lost: after the lease it comes again.
+	now = now.Add(gateway.CommandLease + time.Second)
+	if cmds, _ = f.client.Checkin(ctx, id, nil, nil); len(cmds) != 1 {
+		t.Fatalf("not redelivered after lease: %+v", cmds)
+	}
+	// Acknowledged: it is gone for good.
+	if _, err := f.client.Checkin(ctx, id, nil, []string{"c1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.client.Enrol(context.Background(), token, "pc-2", "windows"); err == nil {
-		t.Fatal("token was accepted twice")
+	now = now.Add(gateway.CommandLease + time.Second)
+	if cmds, _ = f.client.Checkin(ctx, id, nil, nil); len(cmds) != 0 || f.store.PendingCommands(id.DeviceID) != 0 {
+		t.Fatalf("command survived acknowledgement: %+v", cmds)
+	}
+}
+
+func TestCommandCannotBeAcknowledgedBeforeItIsSent(t *testing.T) {
+	f := setup(t)
+	id := f.enrol(t)
+	ctx := context.Background()
+	f.store.QueueCommand(id.DeviceID, protocol.Command{ID: "c1", Action: "device.isolate"})
+	cmds, err := f.client.Checkin(ctx, id, nil, []string{"c1"})
+	if err != nil || len(cmds) != 1 {
+		t.Fatalf("a guessed acknowledgement swallowed the command: %v %+v", err, cmds)
+	}
+}
+
+func TestInboxDeduplicatesAndAcknowledges(t *testing.T) {
+	in := agent.NewInbox()
+	c1 := protocol.Command{ID: "c1"}
+	if fresh := in.Receive(nil, []protocol.Command{c1}); len(fresh) != 1 {
+		t.Fatal("first receipt not reported")
+	}
+	if acks := in.Acks(); len(acks) != 1 || acks[0] != "c1" {
+		t.Fatalf("acks: %v", acks)
+	}
+	// Redelivered (our ack was lost): not fresh, still acknowledged.
+	if fresh := in.Receive(nil, []protocol.Command{c1}); len(fresh) != 0 {
+		t.Fatal("redelivered command reported as new")
+	}
+	if acks := in.Acks(); len(acks) != 1 {
+		t.Fatalf("acks after redelivery: %v", acks)
+	}
+	in.Receive([]string{"c1"}, nil)
+	if len(in.Acks()) != 0 {
+		t.Fatal("ack not cleared after a successful check-in")
+	}
+}
+
+func TestEnrolTokenIsSingleUseButRetryableWithTheSameKey(t *testing.T) {
+	f := setup(t)
+	token := f.token()
+	id, err := enrolWith(t, f.client, token, "pc-1", "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enrolWith(t, f.client, token, "pc-2", "windows"); err == nil {
+		t.Fatal("token was accepted for a second key")
+	}
+	// Same key, same token: the lost-response retry gets the same device.
+	retry := &agent.Identity{PrivateKey: id.PrivateKey}
+	if err := f.client.Enrol(context.Background(), retry, token, "pc-1", "windows"); err != nil {
+		t.Fatalf("retry with the same key failed: %v", err)
+	}
+	if retry.DeviceID != id.DeviceID {
+		t.Fatalf("retry produced a different device: %s vs %s", retry.DeviceID, id.DeviceID)
 	}
 }
 
@@ -107,7 +187,7 @@ func TestEnrolRejectsBadTokens(t *testing.T) {
 	f := setup(t)
 	expired := f.store.IssueToken("clinic-a", time.Hour, time.Now().Add(-2*time.Hour))
 	for name, token := range map[string]string{"expired": expired, "unknown": "enr_nope", "empty": ""} {
-		if _, err := f.client.Enrol(context.Background(), token, "pc", "windows"); err == nil {
+		if _, err := enrolWith(t, f.client, token, "pc", "windows"); err == nil {
 			t.Errorf("%s token was accepted", name)
 		}
 	}
@@ -115,12 +195,40 @@ func TestEnrolRejectsBadTokens(t *testing.T) {
 
 func TestEnrolBadRequestDoesNotBurnToken(t *testing.T) {
 	f := setup(t)
-	token := f.store.IssueToken("clinic-a", time.Hour, time.Now())
-	if _, err := f.client.Enrol(context.Background(), token, "pc", "toaster"); err == nil {
+	token := f.token()
+	if _, err := enrolWith(t, f.client, token, "pc", "toaster"); err == nil {
 		t.Fatal("unsupported platform accepted")
 	}
-	if _, err := f.client.Enrol(context.Background(), token, "pc", "windows"); err != nil {
+	if _, err := enrolWith(t, f.client, token, "pc", "windows"); err != nil {
 		t.Fatalf("token was consumed by a rejected request: %v", err)
+	}
+}
+
+func TestEnrolRequiresProofOfKeyPossession(t *testing.T) {
+	f := setup(t)
+	victim := f.enrol(t)
+	victimPub := ed25519.PrivateKey(victim.PrivateKey).Public().(ed25519.PublicKey)
+	attacker, _ := agent.NewIdentity()
+	token := f.token()
+	body, _ := json.Marshal(protocol.EnrolRequest{
+		Token: token, PublicKey: base64.StdEncoding.EncodeToString(victimPub), Hostname: "x", Platform: "windows",
+	})
+	// Registering someone else's public key, signed with our own key.
+	if got := rawPost(t, f.srv.URL, "/v1/enrol", "", "", ed25519.PrivateKey(attacker.PrivateKey), body, body, time.Now()); got != http.StatusUnauthorized {
+		t.Fatalf("enrolled a key without holding it: %d", got)
+	}
+	// Unsigned.
+	resp, err := http.Post(f.srv.URL+"/v1/enrol", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unsigned enrolment: %d", resp.StatusCode)
+	}
+	// Neither attempt burned the token.
+	if _, err := enrolWith(t, f.client, token, "pc", "windows"); err != nil {
+		t.Fatalf("token burned by rejected enrolment: %v", err)
 	}
 }
 
@@ -130,18 +238,22 @@ func TestCheckinAuthentication(t *testing.T) {
 	other := f.enrol(t)
 	key := ed25519.PrivateKey(id.PrivateKey)
 	now := time.Now()
+	post := func(dev, signedDev string, k ed25519.PrivateKey, body, signed []byte, at time.Time) int {
+		return rawPost(t, f.srv.URL, "/v1/checkin", dev, signedDev, k, body, signed, at)
+	}
 
 	cases := []struct {
 		name string
 		got  int
 	}{
-		{"valid", f.rawCheckin(t, id.DeviceID, key, checkinBody("n1"), now, checkinBody("n1"))},
-		{"replayed nonce", f.rawCheckin(t, id.DeviceID, key, checkinBody("n1"), now, checkinBody("n1"))},
-		{"body changed after signing", f.rawCheckin(t, id.DeviceID, key, checkinBody("n2"), now, checkinBody("n3"))},
-		{"another device's key", f.rawCheckin(t, id.DeviceID, ed25519.PrivateKey(other.PrivateKey), checkinBody("n4"), now, checkinBody("n4"))},
-		{"unknown device", f.rawCheckin(t, "dev_missing", key, checkinBody("n5"), now, checkinBody("n5"))},
-		{"stale timestamp", f.rawCheckin(t, id.DeviceID, key, checkinBody("n6"), now.Add(-10*time.Minute), checkinBody("n6"))},
-		{"future timestamp", f.rawCheckin(t, id.DeviceID, key, checkinBody("n7"), now.Add(10*time.Minute), checkinBody("n7"))},
+		{"valid", post(id.DeviceID, id.DeviceID, key, checkinBody("n1"), checkinBody("n1"), now)},
+		{"replayed nonce", post(id.DeviceID, id.DeviceID, key, checkinBody("n1"), checkinBody("n1"), now)},
+		{"body changed after signing", post(id.DeviceID, id.DeviceID, key, checkinBody("n2"), checkinBody("n3"), now)},
+		{"another device's key", post(id.DeviceID, id.DeviceID, ed25519.PrivateKey(other.PrivateKey), checkinBody("n4"), checkinBody("n4"), now)},
+		{"signature made for another device ID", post(id.DeviceID, other.DeviceID, key, checkinBody("n8"), checkinBody("n8"), now)},
+		{"unknown device", post("dev_missing", "dev_missing", key, checkinBody("n5"), checkinBody("n5"), now)},
+		{"stale timestamp", post(id.DeviceID, id.DeviceID, key, checkinBody("n6"), checkinBody("n6"), now.Add(-10*time.Minute))},
+		{"future timestamp", post(id.DeviceID, id.DeviceID, key, checkinBody("n7"), checkinBody("n7"), now.Add(10*time.Minute))},
 	}
 	for i, c := range cases {
 		want := http.StatusUnauthorized
@@ -178,7 +290,42 @@ func TestOversizedBodyIsRejected(t *testing.T) {
 	}
 }
 
-func TestIdentityRoundTrip(t *testing.T) {
+func TestCheckinRateLimit(t *testing.T) {
+	f := setup(t)
+	id := f.enrol(t)
+	f.store.MinCheckinInterval = 5 * time.Second
+	ctx := context.Background()
+	if _, err := f.client.Checkin(ctx, id, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.client.Checkin(ctx, id, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("second immediate check-in: %v", err)
+	}
+}
+
+func TestCheckinStoresFactsAndValidatesThem(t *testing.T) {
+	f := setup(t)
+	id := f.enrol(t)
+	ctx := context.Background()
+	facts := map[string]json.RawMessage{"disk.encryption": json.RawMessage(`"on"`)}
+	if _, err := f.client.Checkin(ctx, id, facts, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(f.store.Facts(id.DeviceID)["disk.encryption"]); got != `"on"` {
+		t.Fatalf("fact not stored: %q", got)
+	}
+	bad := map[string]json.RawMessage{"Bad Key; drop table": json.RawMessage(`1`)}
+	if _, err := f.client.Checkin(ctx, id, bad, nil); err == nil {
+		t.Fatal("invalid fact name accepted")
+	}
+	huge, _ := json.Marshal(strings.Repeat("x", 2000))
+	if _, err := f.client.Checkin(ctx, id, map[string]json.RawMessage{"big": huge}, nil); err == nil {
+		t.Fatal("oversized fact value accepted")
+	}
+}
+
+func TestIdentityFile(t *testing.T) {
 	f := setup(t)
 	id := f.enrol(t)
 	path := filepath.Join(t.TempDir(), "state", "identity.json")
@@ -189,23 +336,32 @@ func TestIdentityRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.client.Checkin(context.Background(), loaded, nil); err != nil {
+	if _, err := f.client.Checkin(context.Background(), loaded, nil, nil); err != nil {
 		t.Fatalf("checkin with reloaded identity: %v", err)
 	}
-}
-
-func TestCheckinStoresFactsAndValidatesThem(t *testing.T) {
-	f := setup(t)
-	id := f.enrol(t)
-	facts := map[string]json.RawMessage{"disk.encryption": json.RawMessage(`"on"`)}
-	if _, err := f.client.Checkin(context.Background(), id, facts); err != nil {
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	if len(entries) != 1 {
+		t.Fatalf("temporary files left behind: %v", entries)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := agent.LoadIdentity(path); err == nil {
+			t.Fatal("loaded an identity file readable by other users")
+		}
+	}
+	// A pending identity (key saved, enrolment not finished) loads but cannot check in.
+	pending, _ := agent.NewIdentity()
+	ppath := filepath.Join(t.TempDir(), "identity.json")
+	if err := pending.Save(ppath); err != nil {
 		t.Fatal(err)
 	}
-	if got := string(f.store.Facts(id.DeviceID)["disk.encryption"]); got != `"on"` {
-		t.Fatalf("fact not stored: %q", got)
+	got, err := agent.LoadIdentity(ppath)
+	if err != nil || got.Enrolled() {
+		t.Fatalf("pending identity: %v enrolled=%v", err, got != nil && got.Enrolled())
 	}
-	bad := map[string]json.RawMessage{"Bad Key; drop table": json.RawMessage(`1`)}
-	if _, err := f.client.Checkin(context.Background(), id, bad); err == nil {
-		t.Fatal("invalid fact name accepted")
+	if _, err := f.client.Checkin(context.Background(), got, nil, nil); err == nil {
+		t.Fatal("a pending identity checked in")
 	}
 }

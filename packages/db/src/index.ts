@@ -72,13 +72,10 @@ export function newToken(prefix: string): string {
   return prefix + randomBytes(24).toString("base64url");
 }
 
-export interface ApiTokenSpec {
-  kind: "ai_operator" | "technician" | "manager";
-  principalId: string;
-  providerId?: string;
-  clinicId?: string;
-  expiresAt?: Date;
-}
+export type ApiTokenSpec =
+  | { kind: "ai_operator" | "technician"; principalId: string; providerId: string; expiresAt?: Date }
+  /** A manager token is tied to a users row; it stops working if that user is no longer an active manager. */
+  | { kind: "manager"; userId: string; clinicId: string; expiresAt?: Date };
 
 /**
  * Creates an API bearer token. Needs a privileged connection: the
@@ -87,15 +84,17 @@ export interface ApiTokenSpec {
  */
 export async function issueApiToken(admin: pg.ClientBase, spec: ApiTokenSpec): Promise<string> {
   const token = newToken("cyr_");
+  const manager = spec.kind === "manager";
   await admin.query(
-    `insert into api_tokens (token_hash, principal_kind, principal_id, provider_id, clinic_id, expires_at)
-     values ($1, $2, $3, $4, $5, $6)`,
+    `insert into api_tokens (token_hash, principal_kind, principal_id, provider_id, clinic_id, user_id, expires_at)
+     values ($1, $2, $3, $4, $5, $6, $7)`,
     [
       hashToken(token),
       spec.kind,
-      spec.principalId,
-      spec.providerId ?? null,
-      spec.clinicId ?? null,
+      manager ? spec.userId : spec.principalId,
+      manager ? null : spec.providerId,
+      manager ? spec.clinicId : null,
+      manager ? spec.userId : null,
       spec.expiresAt ?? null,
     ],
   );

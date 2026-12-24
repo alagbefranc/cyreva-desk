@@ -27,18 +27,26 @@ var (
 	ErrTokenInvalid  = errors.New("enrolment token invalid, expired or already used")
 	ErrDeviceUnknown = errors.New("device unknown")
 	ErrReplay        = errors.New("request already seen")
+	ErrTooOften      = errors.New("device is checking in too often")
+	ErrKeyInUse      = errors.New("public key already belongs to a device")
 )
+
+// CommandLease is how long a handed-over command may go unacknowledged
+// before it is handed over again.
+const CommandLease = 2 * time.Minute
 
 // Store is what the gateway needs from persistence. PGStore is the real
 // one; MemoryStore backs unit tests and database-free local runs.
 type Store interface {
 	// Enrol atomically consumes a single-use token and creates the device
-	// in the token's clinic. It returns the new device ID.
+	// in the token's clinic. It returns the new device ID. Repeating the
+	// call with the same token and key returns the same device.
 	Enrol(ctx context.Context, token string, d Device) (string, error)
 	Device(ctx context.Context, id string) (Device, error)
 	// Checkin rejects a nonce it has seen before, records last-seen and the
-	// reported facts, and returns and removes the device's queued commands.
-	Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage) ([]protocol.Command, error)
+	// reported facts, marks acknowledged commands delivered, and returns the
+	// commands that are queued or whose lease has run out.
+	Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error)
 }
 
 func hashToken(token string) []byte {
@@ -58,16 +66,24 @@ type tokenRecord struct {
 	clinicID string
 	expires  time.Time
 	used     bool
+	deviceID string
+}
+
+type pendingCommand struct {
+	cmd    protocol.Command
+	sentAt time.Time // zero until first handed over
 }
 
 type MemoryStore struct {
 	Now func() time.Time
+	// MinCheckinInterval mirrors the database setting. Zero disables it.
+	MinCheckinInterval time.Duration
 
 	mu       sync.Mutex
 	tokens   map[string]*tokenRecord // keyed by token hash; raw tokens are never stored
 	devices  map[string]Device
 	nonces   map[string]time.Time
-	commands map[string][]protocol.Command
+	commands map[string][]*pendingCommand
 	facts    map[string]map[string]json.RawMessage
 }
 
@@ -77,7 +93,7 @@ func NewMemoryStore() *MemoryStore {
 		tokens:   map[string]*tokenRecord{},
 		devices:  map[string]Device{},
 		nonces:   map[string]time.Time{},
-		commands: map[string][]protocol.Command{},
+		commands: map[string][]*pendingCommand{},
 		facts:    map[string]map[string]json.RawMessage{},
 	}
 }
@@ -95,12 +111,24 @@ func (s *MemoryStore) Enrol(_ context.Context, token string, d Device) (string, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.tokens[string(hashToken(token))]
-	if !ok || rec.used || !s.Now().Before(rec.expires) {
+	if !ok || !s.Now().Before(rec.expires) {
 		return "", ErrTokenInvalid
+	}
+	if rec.used {
+		if prev, ok := s.devices[rec.deviceID]; ok && prev.PublicKey.Equal(d.PublicKey) {
+			return prev.ID, nil
+		}
+		return "", ErrTokenInvalid
+	}
+	for _, other := range s.devices {
+		if other.PublicKey.Equal(d.PublicKey) {
+			return "", ErrKeyInUse
+		}
 	}
 	rec.used = true
 	d.ID = randomID("dev_")
 	d.ClinicID = rec.clinicID
+	rec.deviceID = d.ID
 	s.devices[d.ID] = d
 	return d.ID, nil
 }
@@ -115,7 +143,7 @@ func (s *MemoryStore) Device(_ context.Context, id string) (Device, error) {
 	return d, nil
 }
 
-func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts map[string]json.RawMessage) ([]protocol.Command, error) {
+func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.devices[deviceID]
@@ -123,9 +151,12 @@ func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts m
 		return nil, ErrDeviceUnknown
 	}
 	now := s.Now()
+	if !d.LastSeen.IsZero() && now.Sub(d.LastSeen) < s.MinCheckinInterval {
+		return nil, ErrTooOften
+	}
 	// Nonces only need to outlive the signature validity window.
 	for k, seen := range s.nonces {
-		if now.Sub(seen) > 2*protocol.MaxClockSkew {
+		if now.Sub(seen) > 3*protocol.MaxClockSkew {
 			delete(s.nonces, k)
 		}
 	}
@@ -142,16 +173,40 @@ func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts m
 	for k, v := range facts {
 		s.facts[deviceID][k] = v
 	}
-	cmds := s.commands[deviceID]
-	delete(s.commands, deviceID)
-	return cmds, nil
+
+	acked := map[string]bool{}
+	for _, id := range acks {
+		acked[id] = true
+	}
+	var keep []*pendingCommand
+	var out []protocol.Command
+	for _, pc := range s.commands[deviceID] {
+		// Only a command that was actually handed over can be acknowledged.
+		if !pc.sentAt.IsZero() && acked[pc.cmd.ID] {
+			continue
+		}
+		if pc.sentAt.IsZero() || now.Sub(pc.sentAt) > CommandLease {
+			pc.sentAt = now
+			out = append(out, pc.cmd)
+		}
+		keep = append(keep, pc)
+	}
+	s.commands[deviceID] = keep
+	return out, nil
 }
 
 // QueueCommand adds a command for a device to collect at its next check-in.
 func (s *MemoryStore) QueueCommand(deviceID string, c protocol.Command) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.commands[deviceID] = append(s.commands[deviceID], c)
+	s.commands[deviceID] = append(s.commands[deviceID], &pendingCommand{cmd: c})
+}
+
+// PendingCommands reports how many commands are not yet acknowledged.
+func (s *MemoryStore) PendingCommands(deviceID string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.commands[deviceID])
 }
 
 // Facts returns the latest facts reported by a device.

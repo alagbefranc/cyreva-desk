@@ -48,6 +48,10 @@ func (s *PGStore) Enrol(ctx context.Context, token string, d Device) (string, er
 	var id *string
 	err := s.pool.QueryRow(ctx, "select gateway_enrol($1, $2, $3, $4)::text",
 		hashToken(token), d.Hostname, d.Platform, []byte(d.PublicKey)).Scan(&id)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return "", ErrKeyInUse
+	}
 	if err != nil {
 		return "", err
 	}
@@ -76,7 +80,7 @@ func (s *PGStore) Device(ctx context.Context, id string) (Device, error) {
 	return d, nil
 }
 
-func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage) ([]protocol.Command, error) {
+func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error) {
 	if !uuidPattern.MatchString(deviceID) {
 		return nil, ErrDeviceUnknown
 	}
@@ -87,9 +91,17 @@ func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map
 	if err != nil {
 		return nil, err
 	}
+	if acks == nil {
+		acks = []string{}
+	}
+	for _, a := range acks {
+		if !uuidPattern.MatchString(a) {
+			return nil, errors.New("acknowledged command ID is not a UUID")
+		}
+	}
 	rows, err := s.pool.Query(ctx,
-		"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb)",
-		deviceID, nonce, string(factsJSON))
+		"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb, $4::uuid[])",
+		deviceID, nonce, string(factsJSON), acks)
 	if err != nil {
 		return nil, mapCheckinError(err)
 	}
@@ -117,6 +129,8 @@ func mapCheckinError(err error) error {
 			return ErrReplay
 		case "CY002":
 			return ErrDeviceUnknown
+		case "CY003":
+			return ErrTooOften
 		}
 	}
 	return err

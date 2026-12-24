@@ -1,6 +1,6 @@
 // Command cyreva-agent enrols this device on first run, then checks in on an
 // interval, reporting inventory each time. It does not execute commands yet;
-// it only logs what it receives.
+// it logs and acknowledges what it receives.
 package main
 
 import (
@@ -18,7 +18,7 @@ import (
 
 func main() {
 	gatewayURL := flag.String("gateway", "http://127.0.0.1:8443", "agent gateway URL")
-	token := flag.String("enrol-token", "", "one-time enrolment token (first run only)")
+	token := flag.String("enrol-token", "", "one-time enrolment token (needed until enrolment completes)")
 	identityPath := flag.String("identity", "cyreva-identity.json", "path to the device identity file")
 	interval := flag.Duration("interval", time.Minute, "check-in interval")
 	once := flag.Bool("once", false, "check in once and exit")
@@ -30,28 +30,41 @@ func main() {
 
 	id, err := agent.LoadIdentity(*identityPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		if *token == "" {
-			log.Fatal("not enrolled: pass -enrol-token")
-		}
-		host, _ := os.Hostname()
-		if id, err = client.Enrol(ctx, *token, host, agent.Platform()); err != nil {
-			log.Fatalf("enrolment failed: %v", err)
+		// Store the key before spending the token: if anything fails after
+		// this point, the next run retries enrolment with the same key.
+		if id, err = agent.NewIdentity(); err != nil {
+			log.Fatalf("could not generate device key: %v", err)
 		}
 		if err = id.Save(*identityPath); err != nil {
 			log.Fatalf("could not save identity: %v", err)
 		}
-		log.Printf("enrolled as %s", id.DeviceID)
 	} else if err != nil {
 		log.Fatalf("could not load identity: %v", err)
 	}
+	if !id.Enrolled() {
+		if *token == "" {
+			log.Fatal("not enrolled: pass -enrol-token")
+		}
+		host, _ := os.Hostname()
+		if err = client.Enrol(ctx, id, *token, host, agent.Platform()); err != nil {
+			log.Fatalf("enrolment failed (safe to retry with the same token): %v", err)
+		}
+		if err = id.Save(*identityPath); err != nil {
+			log.Fatalf("enrolled as %s but could not save identity (retry with the same token): %v", id.DeviceID, err)
+		}
+		log.Printf("enrolled as %s", id.DeviceID)
+	}
 
+	inbox := agent.NewInbox()
 	for {
-		cmds, err := client.Checkin(ctx, id, agent.Collect(ctx))
+		acks := inbox.Acks()
+		cmds, err := client.Checkin(ctx, id, agent.Collect(ctx), acks)
 		if err != nil {
 			log.Printf("check-in failed: %v", err)
 		} else {
-			log.Printf("checked in; %d command(s) received", len(cmds))
-			for _, c := range cmds {
+			fresh := inbox.Receive(acks, cmds)
+			log.Printf("checked in; %d acknowledged, %d new command(s)", len(acks), len(fresh))
+			for _, c := range fresh {
 				log.Printf("command %s: %s (not executed: executor not built yet)", c.ID, c.Action)
 			}
 		}

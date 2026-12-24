@@ -34,6 +34,29 @@ declare module "fastify" {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ENROLMENT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/** Text Postgres can store and a person can read: no control characters, valid Unicode. */
+function cleanText(s: string): boolean {
+  return s.isWellFormed() && !CONTROL_CHARS.test(s);
+}
+
+function cleanParams(params: Record<string, string>): boolean {
+  return Object.entries(params).every(([k, v]) => cleanText(k) && cleanText(v));
+}
+
+/** Key-order-independent comparison of two flat string maps. */
+function sameParams(a: Record<string, string>, b: Record<string, string>): boolean {
+  const ka = Object.keys(a).sort();
+  const kb = Object.keys(b).sort();
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k] === b[k]);
+}
+
+export interface AppOptions {
+  /** Separate pool for token lookups, so busy clinics cannot starve sign-in. */
+  authPool?: pg.Pool;
+  logger?: boolean | object;
+}
 
 function httpError(statusCode: number, message: string): Error {
   return Object.assign(new Error(message), { statusCode });
@@ -68,26 +91,40 @@ function actorOf(p: Principal): string {
   return `${p.kind}:${p.id}`;
 }
 
-async function targetExists(
+/**
+ * Returns the target's canonical ID, or null if it does not exist in this
+ * clinic. Device and account IDs come back exactly as the database stores
+ * them, so later comparisons never depend on the caller's letter case.
+ */
+async function resolveTarget(
   c: pg.ClientBase,
   clinicId: string,
   action: ActionType,
   targetId: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const kind = ACTION_CATALOG[action].target;
-  if (kind === "clinic") return targetId === clinicId;
-  if (kind === "message") return targetId.length > 0;
-  if (!UUID.test(targetId)) return false;
+  if (kind === "clinic") return targetId.toLowerCase() === clinicId ? clinicId : null;
+  if (kind === "message") return targetId;
+  if (!UUID.test(targetId)) return null;
   const table = kind === "device" ? "devices" : "users";
-  const r = await c.query(`select 1 from ${table} where id = $1 and clinic_id = $2`, [
-    targetId,
-    clinicId,
-  ]);
-  return r.rowCount === 1;
+  const r = await c.query<{ id: string }>(
+    `select id::text as id from ${table} where id = $1 and clinic_id = $2`,
+    [targetId, clinicId],
+  );
+  return r.rows[0]?.id ?? null;
 }
 
+/**
+ * Takes the per-clinic decision lock, then reads everything the engine needs.
+ * The kill switch is read after the lock, so a decision that waited in the
+ * queue sees a switch that was turned on while it waited.
+ */
 async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<PolicyContext> {
-  const now = (await c.query<{ now: Date }>("select now() as now")).rows[0]!.now;
+  await c.query("select pg_advisory_xact_lock(hashtextextended($1, 1))", [clinic.id]);
+  const now = (await c.query<{ now: Date }>("select clock_timestamp() as now")).rows[0]!.now;
+  const clinicKill = (
+    await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from clinics where id = $1", [clinic.id])
+  ).rows[0]!.ai_kill_switch;
   const global = (await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from platform_settings"))
     .rows[0]!.ai_kill_switch;
   const autonomy = await c.query<{ action: string }>(
@@ -108,7 +145,7 @@ async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<Polic
   }
   return {
     now,
-    killSwitch: { global, clinic: clinic.ai_kill_switch },
+    killSwitch: { global, clinic: clinicKill },
     automaticActions: new Set(autonomy.rows.map((r) => r.action).filter(isActionType)),
     recentAiActions,
   };
@@ -141,16 +178,24 @@ const clinicParams = {
   properties: { clinicId: { type: "string" } },
 } as const;
 
-export function buildApp(pool: pg.Pool): FastifyInstance {
+export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance {
+  const authPool = opts.authPool ?? pool;
   const app = Fastify({
     bodyLimit: 64 * 1024,
-    // Reject unexpected fields outright instead of silently dropping them.
-    ajv: { customOptions: { removeAdditional: false } },
+    logger: opts.logger ?? false,
+    // Reject unexpected fields instead of dropping them, and never coerce
+    // types: {"on": null} must not be read as "off".
+    ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
 
-  app.setErrorHandler((err: Error & { statusCode?: number }, _req, reply) => {
-    const status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
-    if (status >= 500) app.log.error(err);
+  app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, req, reply) => {
+    let status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
+    // Database busy: pool exhausted, lock wait or statement timed out.
+    if (err.code === "55P03" || err.code === "57014" || /timeout exceeded when trying to connect/.test(err.message)) {
+      status = 503;
+    }
+    if (status >= 500) req.log.error({ err }, "request failed");
+    if (status === 503) return void reply.status(503).send({ error: "busy, try again" });
     // Never send internal error text to the caller.
     void reply.status(status).send({ error: status >= 500 ? "internal error" : err.message });
   });
@@ -166,16 +211,16 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
     }
   });
 
-  app.get("/healthz", async (_req, reply) => reply.status(204).send());
+  app.get("/healthz", { config: { public: true } }, async (_req, reply) => reply.status(204).send());
 
   app.decorateRequest("principal", null as unknown as Principal);
 
   app.addHook("onRequest", async (req) => {
-    if (req.url === "/healthz") return;
+    if ((req.routeOptions.config as { public?: boolean }).public) return;
     const header = req.headers.authorization ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     if (!token) throw httpError(401, "not authenticated");
-    const r = await pool.query<{
+    const r = await authPool.query<{
       principal_kind: Requester;
       principal_id: string;
       provider_id: string | null;
@@ -208,6 +253,9 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
     const client = await pool.connect();
     try {
       return await withScope(client, scope, async (c) => {
+        // Bound how long one request can hold or wait for the clinic lock.
+        await c.query("set local lock_timeout = '5s'");
+        await c.query("set local statement_timeout = '15s'");
         const r = await c.query<ClinicRow>("select id, ai_kill_switch from clinics where id = $1", [
           clinicId,
         ]);
@@ -236,7 +284,7 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
           required: ["action", "targetId"],
           additionalProperties: false,
           properties: {
-            action: { type: "string", minLength: 1, maxLength: 64 },
+            action: { type: "string", minLength: 1, maxLength: 64, pattern: "^[a-z0-9_.]+$" },
             targetId: { type: "string", minLength: 1, maxLength: 512 },
             params: {
               type: "object",
@@ -250,23 +298,30 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
     async (req, reply) => {
       const body = req.body as { action: string; targetId: string; params?: Record<string, string> };
       const p = req.principal;
+      const params = body.params ?? {};
+      if (!cleanText(body.targetId) || !cleanParams(params)) {
+        throw httpError(400, "targetId and params must be plain text without control characters");
+      }
       const out = await inClinic(req, async (c, clinic) => {
-        // Serialise decisions per clinic so two concurrent requests cannot
-        // both slip under a blast-radius limit.
-        await c.query("select pg_advisory_xact_lock(hashtextextended($1, 1))", [clinic.id]);
+        // policyContext takes the per-clinic lock, so two concurrent requests
+        // cannot both slip under a blast-radius limit.
+        const ctx = await policyContext(c, clinic);
 
-        if (isActionType(body.action) && !(await targetExists(c, clinic.id, body.action, body.targetId))) {
-          return { status: 404, body: { error: "target not found in this clinic" } };
+        let targetId = body.targetId;
+        if (isActionType(body.action)) {
+          const canonical = await resolveTarget(c, clinic.id, body.action, body.targetId);
+          if (canonical === null) return { status: 404, body: { error: "target not found in this clinic" } };
+          targetId = canonical;
         }
 
         const request: ActionRequest = {
           clinicId: clinic.id,
           action: body.action,
-          targetId: body.targetId,
+          targetId,
           requestedBy: p.kind,
           requesterId: p.id,
         };
-        const decision = evaluate(request, await policyContext(c, clinic));
+        const decision = evaluate(request, ctx);
         const status = statusFor(decision);
         const confirmBy = decision.outcome === "execute_pending_confirmation" ? decision.confirmBy : null;
 
@@ -277,13 +332,13 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
           [
             clinic.id,
             body.action,
-            body.targetId,
+            targetId,
             p.kind,
             p.id,
             decision.outcome,
             decision.reason,
             confirmBy,
-            JSON.stringify(body.params ?? {}),
+            JSON.stringify(params),
             status,
           ],
         );
@@ -291,12 +346,13 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
         await audit(c, clinic.id, actorOf(p), "action.requested", {
           request_id: id,
           action: body.action,
-          target_id: body.targetId,
+          target_id: targetId,
+          params,
           outcome: decision.outcome,
           reason: decision.reason,
         });
         if (status === "dispatched" && isActionType(body.action)) {
-          await queueCommand(c, clinic.id, id, body.action, body.targetId, body.params ?? {});
+          await queueCommand(c, clinic.id, id, body.action, targetId, params);
         }
         return {
           status: 201,
@@ -316,22 +372,40 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
 
   // Approve a tier 3 action ------------------------------------------------------
 
+  // The approver must send back exactly what they are approving. The stored
+  // request is dispatched only if it matches, so nobody approves parameters
+  // they were not shown.
   app.post(
     "/v1/clinics/:clinicId/actions/:actionId/approve",
+    {
+      schema: {
+        body: {
+          type: "object",
+          required: ["action", "targetId", "params"],
+          additionalProperties: false,
+          properties: {
+            action: { type: "string", maxLength: 64 },
+            targetId: { type: "string", maxLength: 512 },
+            params: { type: "object", maxProperties: 16, additionalProperties: { type: "string", maxLength: 256 } },
+          },
+        },
+      },
+    },
     async (req, reply) => {
       requireKind(req, "manager");
       const p = req.principal;
+      const seen = req.body as { action: string; targetId: string; params: Record<string, string> };
       const { actionId } = req.params as { actionId: string };
       if (!UUID.test(actionId)) throw httpError(404, "action not found");
       const out = await inClinic(req, async (c, clinic) => {
-        await c.query("select pg_advisory_xact_lock(hashtextextended($1, 1))", [clinic.id]);
+        const ctx = await policyContext(c, clinic);
         const r = await c.query<{
           action: string;
           target_id: string;
           requested_by: Requester;
           requester_id: string;
           status: string;
-          params: unknown;
+          params: Record<string, string>;
         }>(
           `select action, target_id, requested_by, requester_id, status, params
            from action_requests where id = $1 and clinic_id = $2 for update`,
@@ -342,7 +416,23 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
         if (row.status !== "pending_approval" || !isActionType(row.action)) {
           return { status: 409, body: { error: "action is not waiting for approval" } };
         }
-        const ctx = await policyContext(c, clinic);
+        const refuse = async (reason: string): Promise<Reply> => {
+          await audit(c, clinic.id, actorOf(p), "action.approval_refused", { request_id: actionId, reason });
+          return { status: 409, body: { error: reason } };
+        };
+        if (seen.action !== row.action || seen.targetId !== row.target_id || !sameParams(seen.params, row.params)) {
+          return refuse("approval does not match the stored request");
+        }
+        // The token says "manager"; the users table has the final word, read
+        // inside this transaction.
+        const u = await c.query<{ role: "manager" | "staff"; status: string }>(
+          "select role, status from users where id = $1 and clinic_id = $2 for share",
+          [p.id, clinic.id],
+        );
+        const approver = u.rows[0];
+        if (!approver || approver.status !== "active") {
+          return refuse("approver is not an active user of this clinic");
+        }
         const decision = evaluate(
           {
             clinicId: clinic.id,
@@ -352,22 +442,16 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
             requesterId: row.requester_id,
             approval: {
               approverId: p.id,
-              approverRole: "manager",
+              approverRole: approver.role,
               clinicId: clinic.id,
-              action: row.action,
-              targetId: row.target_id,
+              action: seen.action,
+              targetId: seen.targetId,
               approvedAt: ctx.now,
             },
           },
           ctx,
         );
-        if (decision.outcome !== "execute") {
-          await audit(c, clinic.id, actorOf(p), "action.approval_refused", {
-            request_id: actionId,
-            reason: decision.reason,
-          });
-          return { status: 409, body: { error: decision.reason } };
-        }
+        if (decision.outcome !== "execute") return refuse(decision.reason);
         await c.query(
           "insert into action_approvals (action_request_id, clinic_id, approver_id) values ($1, $2, $3)",
           [actionId, clinic.id, p.id],
@@ -378,6 +462,7 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
           request_id: actionId,
           action: row.action,
           target_id: row.target_id,
+          params: row.params,
         });
         return { status: 200, body: { id: actionId, status: "dispatched" } };
       });
@@ -388,7 +473,7 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
   app.get("/v1/clinics/:clinicId/actions", async (req, reply) => {
     const out = await inClinic(req, async (c, clinic) => {
       const r = await c.query(
-        `select id, action, target_id, requested_by, requester_id, outcome, status, reason,
+        `select id, action, target_id, params, requested_by, requester_id, outcome, status, reason,
                 confirm_by, created_at
          from action_requests where clinic_id = $1 order by created_at desc limit 100`,
         [clinic.id],
@@ -453,8 +538,32 @@ export function buildApp(pool: pg.Pool): FastifyInstance {
       const p = req.principal;
       const out = await inClinic(req, async (c, clinic) => {
         await c.query("update clinics set ai_kill_switch = $1 where id = $2", [on, clinic.id]);
-        await audit(c, clinic.id, actorOf(p), "clinic.ai_kill_switch", { on });
-        return { status: 200, body: { on } };
+        // Turning the switch on also withdraws AI commands not yet confirmed
+        // delivered. This deliberately does not wait for the decision lock:
+        // the switch must never queue behind the requests it exists to stop.
+        // Anything that slips in afterwards is held back by the gateway.
+        let cancelled: { id: string; was: string }[] = [];
+        if (on) {
+          const r = await c.query<{ id: string; was: string; action_request_id: string }>(
+            `with pending as (
+               select c.id, c.status as was, c.action_request_id from commands c
+               join action_requests ar on ar.id = c.action_request_id
+               where c.clinic_id = $1 and c.status in ('queued', 'sent')
+                 and ar.requested_by = 'ai_operator'
+               for update of c)
+             update commands c set status = 'cancelled' from pending
+             where c.id = pending.id
+             returning c.id, pending.was, c.action_request_id`,
+            [clinic.id],
+          );
+          cancelled = r.rows.map((x) => ({ id: x.id, was: x.was }));
+          await c.query("update action_requests set status = 'cancelled' where id = any($1::uuid[])", [
+            r.rows.map((x) => x.action_request_id),
+          ]);
+        }
+        // "was: sent" means the device may already hold the command.
+        await audit(c, clinic.id, actorOf(p), "clinic.ai_kill_switch", { on, cancelled_commands: cancelled });
+        return { status: 200, body: { on, cancelledCommands: cancelled.length } };
       });
       return reply.status(out.status).send(out.body);
     },
