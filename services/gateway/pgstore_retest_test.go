@@ -394,6 +394,10 @@ func TestPGFactHistoryIsBounded(t *testing.T) {
 	}
 }
 
+// testLoginPassword is given to the throwaway login roles these tests create,
+// for servers that require password authentication. It differs on every run.
+var testLoginPassword = fmt.Sprintf("t%x", sha256.Sum256([]byte(fmt.Sprint(os.Getpid(), time.Now().UnixNano()))))[:33]
+
 // loginURL returns the test database URL for another login role.
 func (f *pgFixture) loginURL(t *testing.T, role string) string {
 	t.Helper()
@@ -401,7 +405,7 @@ func (f *pgFixture) loginURL(t *testing.T, role string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.User = url.User(role)
+	u.User = url.UserPassword(role, testLoginPassword)
 	return u.String()
 }
 
@@ -456,7 +460,7 @@ func TestPGGatewayLoginRoles(t *testing.T) {
 	suffix := fmt.Sprintf("%d_%d", os.Getpid(), time.Now().UnixNano())
 	role := func(name, attrs string) string {
 		name = name + "_" + suffix
-		f.exec(t, "create role "+name+" "+attrs)
+		f.exec(t, "create role "+name+" "+attrs+" password '"+testLoginPassword+"'")
 		t.Cleanup(func() { f.admin.Exec(ctx, "drop role if exists "+name) })
 		return name
 	}
@@ -488,8 +492,8 @@ func TestPGGatewayLoginRoles(t *testing.T) {
 
 	t.Run("login is cyreva_gateway itself", func(t *testing.T) {
 		// The role is shared by the cluster; restore NOLOGIN afterwards.
-		f.exec(t, "alter role cyreva_gateway login")
-		t.Cleanup(func() { f.admin.Exec(ctx, "alter role cyreva_gateway nologin") })
+		f.exec(t, "alter role cyreva_gateway login password '"+testLoginPassword+"'")
+		t.Cleanup(func() { f.admin.Exec(ctx, "alter role cyreva_gateway nologin password null") })
 		store := f.enrolAndCheckinThrough(t, f.loginURL(t, "cyreva_gateway"), "enr_direct")
 		if err := store.RequireRestrictedLogin(ctx, false, warn); err != nil {
 			t.Fatalf("cyreva_gateway login refused: %v", err)
