@@ -27,6 +27,7 @@ type pgFixture struct {
 	client *agent.Client
 	clinic string
 	url    string
+	dbURL  string // superuser URL of the test database
 }
 
 func (f *pgFixture) exec(t *testing.T, sql string, args ...any) {
@@ -118,7 +119,7 @@ func setupPG(t *testing.T) *pgFixture {
 		root.Exec(ctx, "drop database if exists "+name)
 		root.Close(ctx)
 	})
-	return &pgFixture{admin: admin, client: agent.NewClient(srv.URL), clinic: clinic, url: srv.URL}
+	return &pgFixture{admin: admin, client: agent.NewClient(srv.URL), clinic: clinic, url: srv.URL, dbURL: u.String()}
 }
 
 func (f *pgFixture) issueToken(t *testing.T, token string, ttl string) {
@@ -129,6 +130,23 @@ func (f *pgFixture) issueToken(t *testing.T, token string, ttl string) {
 		 values ($1, $2, now() + $3::interval, 'test')`, sum[:], f.clinic, ttl)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func (f *pgFixture) text(t *testing.T, sql string, args ...any) string {
+	t.Helper()
+	var s string
+	if err := f.admin.QueryRow(context.Background(), sql, args...).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func (f *pgFixture) auditIntact(t *testing.T) {
+	t.Helper()
+	var broken *int64
+	if err := f.admin.QueryRow(context.Background(), "select audit_log_verify($1)", f.clinic).Scan(&broken); err != nil || broken != nil {
+		t.Fatalf("audit chain broken: %v %v", err, broken)
 	}
 }
 
@@ -244,38 +262,122 @@ func TestPGEnrolCheckinAndCommands(t *testing.T) {
 	}
 }
 
-func TestPGKillSwitchHoldsBackAICommands(t *testing.T) {
-	f := setupPG(t)
-	ctx := context.Background()
-	f.issueToken(t, "enr_ks", "1 hour")
-	id, err := enrolWith(t, f.client, "enr_ks", "pc", "windows")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.queue(t, id.DeviceID, "device.lock", "ai_operator")
-	f.queue(t, id.DeviceID, "device.restart", "technician")
-
-	for _, sw := range []string{
-		"update clinics set ai_kill_switch = %s",
-		"update platform_settings set ai_kill_switch = %s",
+// A kill switch is terminal for AI commands: they are cancelled and audited
+// at check-in, and turning the switch off again releases nothing.
+func TestPGKillSwitchCancelsAICommands(t *testing.T) {
+	for _, sw := range []struct{ name, sql, reason string }{
+		{"clinic", "update clinics set ai_kill_switch = %s", "clinic_switch_on"},
+		{"global", "update platform_settings set ai_kill_switch = %s", "global_switch_on"},
 	} {
-		f.exec(t, fmt.Sprintf(sw, "true"))
-		cmds, err := f.client.Checkin(ctx, id, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, c := range cmds {
-			if c.Action == "device.lock" {
-				t.Fatalf("AI command delivered while a kill switch was on (%s)", sw)
+		t.Run(sw.name, func(t *testing.T) {
+			f := setupPG(t)
+			ctx := context.Background()
+			f.issueToken(t, "enr_ks", "1 hour")
+			id, err := enrolWith(t, f.client, "enr_ks", "pc", "windows")
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		f.exec(t, fmt.Sprintf(sw, "false"))
+			// One AI command already handed over, one still queued, and a
+			// technician's command that the switch must not touch.
+			aiSent := f.queue(t, id.DeviceID, "device.lock", "ai_operator")
+			if cmds, err := f.client.Checkin(ctx, id, nil, nil); err != nil || len(cmds) != 1 {
+				t.Fatalf("hand-over before the switch: %v %+v", err, cmds)
+			}
+			aiQueued := f.queue(t, id.DeviceID, "device.isolate", "ai_operator")
+			tech := f.queue(t, id.DeviceID, "device.restart", "technician")
+			f.exec(t, "update commands set sent_at = now() - interval '10 minutes' where id = $1", aiSent)
+
+			f.exec(t, fmt.Sprintf(sw.sql, "true"))
+			cmds, err := f.client.Checkin(ctx, id, nil, nil)
+			if err != nil || len(cmds) != 1 || cmds[0].ID != tech {
+				t.Fatalf("with the switch on: %v %+v", err, cmds)
+			}
+			for _, c := range []struct{ id, was string }{{aiSent, "sent"}, {aiQueued, "queued"}} {
+				if got := f.text(t, "select status from commands where id = $1", c.id); got != "cancelled" {
+					t.Errorf("AI command (was %s) is %s, want cancelled", c.was, got)
+				}
+				if got := f.text(t, `select ar.status from action_requests ar
+					join commands c on c.action_request_id = ar.id where c.id = $1`, c.id); got != "cancelled" {
+					t.Errorf("request of AI command (was %s) is %s, want cancelled", c.was, got)
+				}
+				if n := f.count(t, `select count(*) from audit_log
+					where event = 'command.cancelled_by_kill_switch' and actor = 'gateway'
+					  and detail->>'command_id' = $1 and detail->>'device_id' = $2
+					  and detail->>'was' = $3 and detail->>'reason' = $4`,
+					c.id, id.DeviceID, c.was, sw.reason); n != 1 {
+					t.Errorf("cancellation of AI command (was %s) audited %d times", c.was, n)
+				}
+			}
+			if got := f.text(t, `select ar.status from action_requests ar
+				join commands c on c.action_request_id = ar.id where c.id = $1`, tech); got != "dispatched" {
+				t.Errorf("technician request is %s", got)
+			}
+
+			f.exec(t, fmt.Sprintf(sw.sql, "false"))
+			f.exec(t, "update commands set sent_at = now() - interval '10 minutes' where sent_at is not null")
+			cmds, err = f.client.Checkin(ctx, id, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range cmds {
+				if c.ID != tech {
+					t.Fatalf("AI command %s (%s) delivered after the switch was turned off", c.ID, c.Action)
+				}
+			}
+			f.auditIntact(t)
+		})
 	}
-	// The technician's command went out on the first check-in; the AI's is
-	// released once both switches are off.
-	cmds, err := f.client.Checkin(ctx, id, nil, nil)
-	if err != nil || len(cmds) != 1 || cmds[0].Action != "device.lock" {
-		t.Fatalf("after switches off: %v %+v", err, cmds)
+}
+
+// The device is offline for the whole stop, so no check-in sees the switch
+// on. Commands from before the switch-off must still not be delivered.
+func TestPGKillSwitchOffDoesNotReleaseOlderAICommands(t *testing.T) {
+	for _, table := range []string{"clinics", "platform_settings"} {
+		t.Run(table, func(t *testing.T) {
+			f := setupPG(t)
+			ctx := context.Background()
+			f.issueToken(t, "enr_off", "1 hour")
+			id, err := enrolWith(t, f.client, "enr_off", "pc", "windows")
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := f.queue(t, id.DeviceID, "device.isolate", "ai_operator")
+			f.exec(t, "update "+table+" set ai_kill_switch = true")
+			during := f.queue(t, id.DeviceID, "device.lock", "ai_operator")
+			tech := f.queue(t, id.DeviceID, "device.restart", "technician")
+			f.exec(t, "update "+table+" set ai_kill_switch = false")
+			after := f.queue(t, id.DeviceID, "device.lock", "ai_operator")
+
+			cmds, err := f.client.Checkin(ctx, id, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]bool{}
+			for _, c := range cmds {
+				got[c.ID] = true
+			}
+			if got[before] || got[during] {
+				t.Fatalf("an AI command from before the switch-off was delivered: %+v", cmds)
+			}
+			if !got[tech] || !got[after] || len(cmds) != 2 {
+				t.Fatalf("want the technician command and the AI command decided after the stop, got %+v", cmds)
+			}
+			if n := f.count(t, `select count(*) from audit_log
+				where event = 'command.cancelled_by_kill_switch'
+				  and detail->>'reason' = 'created_before_switch_off'
+				  and detail->>'command_id' in ($1, $2)`, before, during); n != 2 {
+				t.Fatalf("%d cancellations audited, want 2", n)
+			}
+			if n := f.count(t, `select count(*) from commands c join action_requests ar on ar.id = c.action_request_id
+				where c.id in ($1, $2) and c.status = 'cancelled' and ar.status = 'cancelled'`, before, during); n != 2 {
+				t.Fatalf("%d commands and requests cancelled, want 2", n)
+			}
+			// The off time cannot be set by hand.
+			f.exec(t, "update "+table+" set ai_kill_switch_off_at = null")
+			if n := f.count(t, "select count(*) from "+table+" where ai_kill_switch_off_at is not null"); n != 1 {
+				t.Fatal("ai_kill_switch_off_at was overwritten by a plain update")
+			}
+		})
 	}
 }
 
@@ -288,8 +390,11 @@ func TestPGRateLimitAndDuplicateKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The same key cannot become a second device, and the attempt leaves the
-	// second token unused.
+	// Once the device has checked in, its key cannot be enrolled again, and
+	// the attempt leaves the second token unused.
+	if _, err := f.client.Checkin(ctx, id, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 	dup := &agent.Identity{PrivateKey: id.PrivateKey}
 	if err := f.client.Enrol(ctx, dup, "enr_b", "pc-2", "windows"); err == nil || !strings.Contains(err.Error(), "409") {
 		t.Fatalf("duplicate key: %v", err)
@@ -298,6 +403,7 @@ func TestPGRateLimitAndDuplicateKey(t *testing.T) {
 		t.Fatalf("%d tokens used", n)
 	}
 
+	f.exec(t, "update devices set last_seen_at = now() - interval '1 hour'")
 	f.exec(t, "update platform_settings set min_checkin_interval_seconds = 30")
 	if _, err := f.client.Checkin(ctx, id, nil, nil); err != nil {
 		t.Fatal(err)

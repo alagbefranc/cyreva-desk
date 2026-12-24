@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end smoke test using the real entry points: migrates an empty
 # database, starts the API and the gateway, enrols an agent, and walks one
-# device through an AI isolation and a manager-approved wipe.
+# device through an AI isolation and a manager-approved wipe, up to the
+# agent's acknowledgement and the command.delivered audit entries.
 #
-# Needs: DATABASE_URL (privileged, pointing at an EMPTY database), jq, curl.
+# Needs: DATABASE_URL (privileged, pointing at an EMPTY database), jq, curl,
+# psql. Ports: SMOKE_API_PORT (default 18080), SMOKE_GATEWAY_PORT (18443).
 set -euo pipefail
 : "${DATABASE_URL:?DATABASE_URL must point at an empty database}"
 cd "$(dirname "$0")/.."
@@ -13,7 +15,11 @@ gw_port=${SMOKE_GATEWAY_PORT:-18443}
 pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
-fail() { echo "SMOKE FAILED: $*" >&2; echo "--- api log" >&2; tail -20 "$work/api.log" >&2 || true; exit 1; }
+fail() {
+  echo "SMOKE FAILED: $*" >&2
+  for l in api gateway; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
+  exit 1
+}
 expect() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok   $1"; }
 
 (cd packages/db && node --experimental-strip-types src/bootstrap.ts) > "$work/boot.json"
@@ -24,8 +30,10 @@ mgr=$(jq -r .managerToken "$work/boot.json")
 
 go build -o "$work/gateway" ./services/gateway/cmd/gateway
 go build -o "$work/agent" ./agent/cmd/cyreva-agent
-PORT=$api_port node --experimental-strip-types services/api/src/server.ts > "$work/api.log" 2>&1 & pids+=($!)
-GATEWAY_ADDR=127.0.0.1:$gw_port "$work/gateway" > "$work/gateway.log" 2>&1 & pids+=($!)
+# The services refuse a privileged database role unless told it is a
+# developer machine; this test runs them as whatever DATABASE_URL names.
+CYREVA_ALLOW_PRIVILEGED_DB=1 PORT=$api_port node --experimental-strip-types services/api/src/server.ts > "$work/api.log" 2>&1 & pids+=($!)
+CYREVA_ALLOW_PRIVILEGED_DB=1 GATEWAY_ADDR=127.0.0.1:$gw_port "$work/gateway" > "$work/gateway.log" 2>&1 & pids+=($!)
 
 api=http://127.0.0.1:$api_port
 for _ in $(seq 1 50); do
@@ -33,10 +41,12 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 curl -fsS "$api/healthz" >/dev/null || fail "API did not start"
+curl -fsS "http://127.0.0.1:$gw_port/healthz" >/dev/null || fail "gateway did not start"
 
 call() { # token method path [json]
   curl -sS -X "$2" -H "authorization: Bearer $1" -H 'content-type: application/json' "$api/v1/clinics/$clinic$3" ${4:+-d "$4"}
 }
+sql() { psql "$DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -At -c "$1"; }
 agent() { "$work/agent" -gateway "http://127.0.0.1:$gw_port" -identity "$work/identity.json" -once "$@" 2>&1; }
 
 expect "unauthenticated request is refused" \
@@ -72,5 +82,20 @@ expect "manager approves the wipe" \
 sleep 6
 agent > "$work/a3.log" || fail "check-in: $(cat "$work/a3.log")"
 grep -q "device.wipe" "$work/a3.log" || fail "approved wipe did not reach the agent"
+grep -q "device.isolate" "$work/a3.log" && fail "isolate was reported as new a second time"
 echo "ok   approved wipe reached the agent"
+
+# Each run is a separate process: acknowledgements come from the inbox file.
+expect "isolate is delivered once acknowledged; wipe is still only sent" \
+  "$(sql "select string_agg(action || '=' || status, ' ' order by action) from commands where target_id = '$device'")" \
+  "device.isolate=delivered device.wipe=sent"
+sleep 6
+agent > "$work/a4.log" || fail "check-in: $(cat "$work/a4.log")"
+grep -q "0 new command" "$work/a4.log" || fail "final check-in reported new commands: $(cat "$work/a4.log")"
+expect "both commands are delivered" \
+  "$(sql "select string_agg(action || '=' || status, ' ' order by action) from commands where target_id = '$device' and delivered_at is not null")" \
+  "device.isolate=delivered device.wipe=delivered"
+expect "each delivery is in the audit log" \
+  "$(sql "select string_agg(detail->>'action', ' ' order by detail->>'action') from audit_log where clinic_id = '$clinic' and event = 'command.delivered' and detail->>'device_id' = '$device'")" \
+  "device.isolate device.wipe"
 echo "smoke test passed"

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -35,17 +36,30 @@ var (
 // before it is handed over again.
 const CommandLease = 2 * time.Minute
 
+// MaxCommandsPerCheckin bounds one hand-over, so the acknowledgements for it
+// fit in the next request (maxAcks) and the response stays small. The same
+// number is fixed in gateway_checkin.
+const MaxCommandsPerCheckin = 50
+
+// MaxFactKeysPerDevice caps how many distinct fact names one device may
+// accumulate. Facts under further new names are ignored.
+const MaxFactKeysPerDevice = 128
+
 // Store is what the gateway needs from persistence. PGStore is the real
 // one; MemoryStore backs unit tests and database-free local runs.
 type Store interface {
 	// Enrol atomically consumes a single-use token and creates the device
 	// in the token's clinic. It returns the new device ID. Repeating the
-	// call with the same token and key returns the same device.
+	// call with the same token and key returns the same device. An unused
+	// token presented with the key of a device of the same clinic that has
+	// never checked in adopts that device (retry after the first token
+	// expired); any other reuse of a key is ErrKeyInUse.
 	Enrol(ctx context.Context, token string, d Device) (string, error)
 	Device(ctx context.Context, id string) (Device, error)
 	// Checkin rejects a nonce it has seen before, records last-seen and the
-	// reported facts, marks acknowledged commands delivered, and returns the
-	// commands that are queued or whose lease has run out.
+	// reported facts, marks acknowledged commands delivered, and returns up
+	// to MaxCommandsPerCheckin commands, oldest first, that are queued or
+	// whose lease has run out.
 	Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error)
 }
 
@@ -121,9 +135,15 @@ func (s *MemoryStore) Enrol(_ context.Context, token string, d Device) (string, 
 		return "", ErrTokenInvalid
 	}
 	for _, other := range s.devices {
-		if other.PublicKey.Equal(d.PublicKey) {
-			return "", ErrKeyInUse
+		if !other.PublicKey.Equal(d.PublicKey) {
+			continue
 		}
+		if other.ClinicID == rec.clinicID && other.LastSeen.IsZero() {
+			rec.used = true
+			rec.deviceID = other.ID
+			return other.ID, nil
+		}
+		return "", ErrKeyInUse
 	}
 	rec.used = true
 	d.ID = randomID("dev_")
@@ -170,8 +190,18 @@ func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts m
 	if s.facts[deviceID] == nil {
 		s.facts[deviceID] = map[string]json.RawMessage{}
 	}
-	for k, v := range facts {
-		s.facts[deviceID][k] = v
+	// Known names first, then new ones in name order up to the cap, as the
+	// database does.
+	names := make([]string, 0, len(facts))
+	for k := range facts {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		if _, known := s.facts[deviceID][k]; !known && len(s.facts[deviceID]) >= MaxFactKeysPerDevice {
+			continue
+		}
+		s.facts[deviceID][k] = facts[k]
 	}
 
 	acked := map[string]bool{}
@@ -185,7 +215,7 @@ func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts m
 		if !pc.sentAt.IsZero() && acked[pc.cmd.ID] {
 			continue
 		}
-		if pc.sentAt.IsZero() || now.Sub(pc.sentAt) > CommandLease {
+		if len(out) < MaxCommandsPerCheckin && (pc.sentAt.IsZero() || now.Sub(pc.sentAt) > CommandLease) {
 			pc.sentAt = now
 			out = append(out, pc.cmd)
 		}

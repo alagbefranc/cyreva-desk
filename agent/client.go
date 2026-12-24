@@ -75,11 +75,17 @@ func (id *Identity) Save(path string) error {
 	if err != nil {
 		return err
 	}
+	return writeFileAtomic(path, data)
+}
+
+// writeFileAtomic writes data to a temporary file in the same directory
+// (mode 0600), syncs it and renames it over path.
+func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".identity-*")
+	tmp, err := os.CreateTemp(dir, ".cyreva-tmp-*")
 	if err != nil {
 		return err
 	}
@@ -102,10 +108,15 @@ func (id *Identity) Save(path string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+// DefaultMaxResponseBytes caps how much of a gateway response is read.
+const DefaultMaxResponseBytes = 16 << 20
+
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
 	Now     func() time.Time
+	// MaxResponseBytes overrides DefaultMaxResponseBytes when positive.
+	MaxResponseBytes int64
 }
 
 func NewClient(baseURL string) *Client {
@@ -129,9 +140,16 @@ func (c *Client) signedPost(ctx context.Context, id *Identity, path string, body
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	limit := c.MaxResponseBytes
+	if limit <= 0 {
+		limit = DefaultMaxResponseBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > limit {
+		return fmt.Errorf("gateway response exceeds %d bytes; not processed", limit)
 	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("gateway returned %s: %s", resp.Status, bytes.TrimSpace(data))
@@ -169,10 +187,14 @@ func (c *Client) Enrol(ctx context.Context, id *Identity, token, hostname, platf
 }
 
 // Checkin sends one signed check-in, reporting facts and acknowledging
-// commands received earlier, and returns the commands handed over.
+// commands received earlier, and returns the commands handed over. The
+// gateway rejects more than MaxAcksPerCheckin acks; Inbox.Acks stays within it.
 func (c *Client) Checkin(ctx context.Context, id *Identity, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error) {
 	if !id.Enrolled() {
 		return nil, errors.New("device is not enrolled")
+	}
+	if len(acks) > MaxAcksPerCheckin {
+		return nil, fmt.Errorf("%d acknowledgements in one check-in; the limit is %d", len(acks), MaxAcksPerCheckin)
 	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
@@ -190,51 +212,4 @@ func (c *Client) Checkin(ctx context.Context, id *Identity, facts map[string]jso
 	var resp protocol.CheckinResponse
 	err = c.signedPost(ctx, id, "/v1/checkin", body, &resp)
 	return resp.Commands, err
-}
-
-// Inbox tracks commands across check-ins: which have been received and
-// still need acknowledging, and which have been seen before, so that a
-// command handed over twice is only acted on once.
-type Inbox struct {
-	seen    map[string]bool
-	pending []string
-}
-
-func NewInbox() *Inbox { return &Inbox{seen: map[string]bool{}} }
-
-// Acks returns the command IDs to acknowledge at the next check-in.
-func (b *Inbox) Acks() []string { return append([]string(nil), b.pending...) }
-
-// Receive records a successful check-in that carried acks and returned
-// cmds. It returns only the commands not seen before.
-func (b *Inbox) Receive(acked []string, cmds []protocol.Command) []protocol.Command {
-	done := map[string]bool{}
-	for _, id := range acked {
-		done[id] = true
-	}
-	var still []string
-	for _, id := range b.pending {
-		if !done[id] {
-			still = append(still, id)
-		}
-	}
-	b.pending = still
-	var fresh []protocol.Command
-	for _, c := range cmds {
-		if !b.seen[c.ID] {
-			b.seen[c.ID] = true
-			fresh = append(fresh, c)
-		}
-		// Acknowledge again even if seen: the earlier ack may have been lost.
-		already := false
-		for _, id := range b.pending {
-			if id == c.ID {
-				already = true
-			}
-		}
-		if !already {
-			b.pending = append(b.pending, c.ID)
-		}
-	}
-	return fresh
 }

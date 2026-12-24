@@ -55,7 +55,16 @@ func main() {
 		log.Printf("enrolled as %s", id.DeviceID)
 	}
 
-	inbox := agent.NewInbox()
+	// The inbox survives restarts, so a -once run acknowledges what the
+	// previous run received and does not treat a re-sent command as new.
+	inboxPath := agent.InboxPath(*identityPath)
+	inbox, err := agent.LoadInbox(inboxPath, id.DeviceID)
+	if err != nil {
+		log.Printf("inbox file unusable, starting with an empty one: %v", err)
+		if err = inbox.Save(inboxPath); err != nil {
+			log.Printf("could not replace inbox file: %v", err)
+		}
+	}
 	for {
 		acks := inbox.Acks()
 		cmds, err := client.Checkin(ctx, id, agent.Collect(ctx), acks)
@@ -63,7 +72,13 @@ func main() {
 			log.Printf("check-in failed: %v", err)
 		} else {
 			fresh := inbox.Receive(acks, cmds)
-			log.Printf("checked in; %d acknowledged, %d new command(s)", len(acks), len(fresh))
+			// Save before reporting the commands, so one recorded as seen
+			// is never reported as new again.
+			if err = inbox.Save(inboxPath); err != nil {
+				log.Printf("could not save inbox (acknowledgements may repeat): %v", err)
+			}
+			log.Printf("checked in; %d acknowledged, %d new command(s), %d acknowledgement(s) waiting",
+				len(acks), len(fresh), inbox.PendingAcks())
 			for _, c := range fresh {
 				log.Printf("command %s: %s (not executed: executor not built yet)", c.ID, c.Action)
 			}

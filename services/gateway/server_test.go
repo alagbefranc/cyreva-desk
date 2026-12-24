@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -363,5 +364,97 @@ func TestIdentityFile(t *testing.T) {
 	}
 	if _, err := f.client.Checkin(context.Background(), got, nil, nil); err == nil {
 		t.Fatal("a pending identity checked in")
+	}
+}
+
+func TestMemoryHandOverIsBoundedAndOldestFirst(t *testing.T) {
+	f := setup(t)
+	id := f.enrol(t)
+	ctx := context.Background()
+	const total = 3*gateway.MaxCommandsPerCheckin - 10
+	for i := 0; i < total; i++ {
+		f.store.QueueCommand(id.DeviceID, protocol.Command{ID: "c" + strconv.Itoa(i), Action: "device.restart"})
+	}
+	var acks []string
+	seen := 0
+	for round := 0; seen < total; round++ {
+		cmds, err := f.client.Checkin(ctx, id, nil, acks)
+		if err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		if want := min(gateway.MaxCommandsPerCheckin, total-seen); len(cmds) != want {
+			t.Fatalf("round %d: %d commands, want %d", round, len(cmds), want)
+		}
+		acks = acks[:0]
+		for _, c := range cmds {
+			if c.ID != "c"+strconv.Itoa(seen) {
+				t.Fatalf("round %d: got %s, want c%d (oldest first)", round, c.ID, seen)
+			}
+			seen++
+			acks = append(acks, c.ID)
+		}
+	}
+	if _, err := f.client.Checkin(ctx, id, nil, acks); err != nil || f.store.PendingCommands(id.DeviceID) != 0 {
+		t.Fatalf("final acknowledgement: %v, %d pending", err, f.store.PendingCommands(id.DeviceID))
+	}
+}
+
+func TestMemoryEnrolRetryWithFreshToken(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	now := time.Now()
+	f.store.Now = func() time.Time { return now }
+	first := f.store.IssueToken("clinic-a", time.Hour, now)
+	id, err := enrolWith(t, f.client, first, "pc-1", "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same clinic, device never checked in: a fresh token adopts it.
+	retry := &agent.Identity{PrivateKey: id.PrivateKey}
+	second := f.store.IssueToken("clinic-a", time.Hour, now)
+	if err := f.client.Enrol(ctx, retry, second, "pc-1", "windows"); err != nil || retry.DeviceID != id.DeviceID {
+		t.Fatalf("retry: %v, device %q want %q", err, retry.DeviceID, id.DeviceID)
+	}
+	// The fresh token is spent: another key cannot use it.
+	if _, err := enrolWith(t, f.client, second, "pc-9", "windows"); err == nil {
+		t.Fatal("token still usable after the retry consumed it")
+	}
+	// Another clinic's token cannot adopt the device.
+	other := &agent.Identity{PrivateKey: id.PrivateKey}
+	if err := f.client.Enrol(ctx, other, f.store.IssueToken("clinic-b", time.Hour, now), "pc-1", "windows"); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("other clinic: %v", err)
+	}
+	// Nor can anything once the device has checked in.
+	if _, err := f.client.Checkin(ctx, id, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	late := &agent.Identity{PrivateKey: id.PrivateKey}
+	if err := f.client.Enrol(ctx, late, f.store.IssueToken("clinic-a", time.Hour, now), "pc-1", "windows"); err == nil || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("after check-in: %v", err)
+	}
+}
+
+func TestMemoryFactNamesAreCapped(t *testing.T) {
+	f := setup(t)
+	id := f.enrol(t)
+	ctx := context.Background()
+	for batch := 0; batch < 3; batch++ {
+		facts := map[string]json.RawMessage{}
+		for i := 0; i < 60; i++ {
+			facts["k."+strconv.Itoa(batch)+"."+strconv.Itoa(i)] = json.RawMessage(`1`)
+		}
+		if _, err := f.client.Checkin(ctx, id, facts, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(f.store.Facts(id.DeviceID)); n != gateway.MaxFactKeysPerDevice {
+		t.Fatalf("%d fact names, want %d", n, gateway.MaxFactKeysPerDevice)
+	}
+	if _, err := f.client.Checkin(ctx, id, map[string]json.RawMessage{"k.0.0": json.RawMessage(`2`), "zz": json.RawMessage(`1`)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	facts := f.store.Facts(id.DeviceID)
+	if string(facts["k.0.0"]) != "2" || facts["zz"] != nil {
+		t.Fatalf("at the cap: k.0.0=%s zz=%s", facts["k.0.0"], facts["zz"])
 	}
 }

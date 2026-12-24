@@ -1,5 +1,6 @@
 // Command gateway runs the agent gateway. With DATABASE_URL set it uses
-// Postgres; without it, an in-memory store that prints one enrolment token
+// Postgres, and refuses a privileged login role unless
+// CYREVA_ALLOW_PRIVILEGED_DB=1 (development only); without it, an in-memory store that prints one enrolment token
 // at start-up, for local development only.
 package main
 
@@ -25,6 +26,11 @@ func main() {
 			log.Fatalf("database: %v", err)
 		}
 		defer pg.Close()
+		allow := os.Getenv("CYREVA_ALLOW_PRIVILEGED_DB") == "1"
+		if err := pg.RequireRestrictedLogin(context.Background(), allow, log.Printf); err != nil {
+			pg.Close()
+			log.Fatalf("database: %v", err)
+		}
 		store = pg
 	} else {
 		mem := gateway.NewMemoryStore()

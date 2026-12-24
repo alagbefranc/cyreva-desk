@@ -46,16 +46,42 @@ alter table commands
 -- Facts are written only by the gateway function; the API never needed this.
 revoke insert on device_facts from cyreva_app;
 
--- A device key identifies exactly one device.
+-- A device key identifies exactly one device. Older releases accepted the
+-- same key twice: the earliest device keeps it, later ones must enrol again.
+do $$
+declare
+  r record;
+begin
+  for r in
+    select d.id, d.clinic_id from public.devices d
+    where d.public_key is not null and exists (
+      select from public.devices o
+      where o.public_key = d.public_key
+        and (o.enrolled_at, o.id) < (d.enrolled_at, d.id))
+    order by d.clinic_id, d.id
+  loop
+    update public.devices set public_key = null where id = r.id;
+    insert into public.audit_log (clinic_id, actor, event, detail)
+      values (r.clinic_id, 'migration', 'device.duplicate_key_cleared',
+              jsonb_build_object('device_id', r.id));
+  end loop;
+end $$;
 create unique index devices_public_key on devices (public_key) where public_key is not null;
 
 -- 3. Manager tokens are tied to a real user -----------------------------------
 
 alter table api_tokens add column user_id uuid;
-update api_tokens set user_id = principal_id::uuid where principal_kind = 'manager';
+-- principal_id used to be free text. A manager token that does not name a
+-- user of its own clinic cannot be tied to anyone, so it is revoked.
+update api_tokens t set user_id = u.id
+  from users u
+  where t.principal_kind = 'manager'
+    and u.clinic_id = t.clinic_id and u.id::text = lower(t.principal_id);
+update api_tokens set revoked_at = coalesce(revoked_at, now())
+  where principal_kind = 'manager' and user_id is null;
 alter table api_tokens
   add constraint api_tokens_manager_is_user
-    check (principal_kind <> 'manager' or user_id is not null),
+    check (principal_kind <> 'manager' or user_id is not null or revoked_at is not null),
   add constraint api_tokens_user_same_clinic
     foreign key (clinic_id, user_id) references users (clinic_id, id);
 
@@ -152,9 +178,43 @@ end $$;
 -- A sent command that is not acknowledged is handed over again after a lease.
 
 alter table commands drop constraint commands_status_check;
+alter table commands add constraint commands_status_check
+  check (status in ('queued', 'sent', 'delivered', 'cancelled'));
+alter table action_requests drop constraint action_requests_status_check;
+alter table action_requests add constraint action_requests_status_check
+  check (status in ('dispatched', 'pending_approval', 'not_run', 'cancelled'));
+
+-- Older releases stored device and account ids as the caller typed them.
+-- Lower-case them before the check below. A command that was still queued
+-- under a mis-cased id never reached its device; it is cancelled and audited
+-- rather than delivered late.
+update action_requests set target_id = lower(target_id)
+  where target_id <> lower(target_id)
+    and target_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+do $$
+declare
+  r record;
+begin
+  for r in
+    select c.id, c.clinic_id, c.action_request_id, c.action, c.status from public.commands c
+    where c.target_kind in ('device', 'account') and c.target_id <> lower(c.target_id)
+    order by c.clinic_id, c.created_at, c.id
+  loop
+    update public.commands c
+      set target_id = lower(c.target_id),
+          status = case when r.status = 'queued' then 'cancelled' else c.status end
+      where c.id = r.id;
+    if r.status = 'queued' then
+      update public.action_requests ar set status = 'cancelled' where ar.id = r.action_request_id;
+      insert into public.audit_log (clinic_id, actor, event, detail)
+        values (r.clinic_id, 'migration', 'command.cancelled_by_migration',
+                jsonb_build_object('command_id', r.id, 'action_request_id', r.action_request_id,
+                                   'action', r.action, 'reason', 'target id was not canonical'));
+    end if;
+  end loop;
+end $$;
+
 alter table commands
-  add constraint commands_status_check
-    check (status in ('queued', 'sent', 'delivered', 'cancelled')),
   add constraint commands_target_canonical
     check (target_kind not in ('device', 'account')
            or target_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
@@ -163,10 +223,6 @@ drop index commands_queue;
 create index commands_pending on commands (clinic_id, target_kind, target_id)
   where status in ('queued', 'sent');
 grant update (status) on commands to cyreva_app;
-
-alter table action_requests drop constraint action_requests_status_check;
-alter table action_requests add constraint action_requests_status_check
-  check (status in ('dispatched', 'pending_approval', 'not_run', 'cancelled'));
 
 alter table platform_settings
   add column min_checkin_interval_seconds integer not null default 5

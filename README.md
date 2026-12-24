@@ -12,7 +12,7 @@ manager. See the [design and plan](docs/plans/2026-12-24-cyreva-desk-design.md).
 | `packages/db` | Postgres schema, row-level security for tenant isolation, hash-chained audit log, migration runner, development bootstrap |
 | `services/api` | Core API: action requests judged by the policy engine, manager approval, command queue, device list, enrolment tokens, kill switch, autonomy grants |
 | `services/gateway` | Agent gateway: device enrolment and signed check-ins, backed by Postgres through a role with no table access (Go) |
-| `agent` | Endpoint agent: enrol, store identity, check in, report inventory (Go; builds for Windows, macOS, Linux) |
+| `agent` | Endpoint agent: enrol, store identity, check in, report inventory, acknowledge commands (Go; builds for Windows, macOS, Linux) |
 | `internal/protocol` | Wire types and request signing shared by agent and gateway |
 | `docs/adr` | Architecture decision records |
 
@@ -20,9 +20,20 @@ How a change reaches a device: a caller (the AI operator, a technician or a
 manager) posts an action request to the API. The policy engine decides. If
 the decision is to run it, a command is queued; the gateway hands it to the
 device at its next check-in. Irreversible actions wait for a manager's
-approval first. Every step is written to the audit log.
+approval first. The device acknowledges the command at its following
+check-in, and only then is it marked delivered.
+
+What the audit log records: enrolment token creation, device enrolment,
+every action request with the policy decision, approvals and refused
+approvals, autonomy changes, the AI kill switch, every hand-over of a command
+to a device (`command.sent`, including re-sends), its acknowledgement
+(`command.delivered`), and commands cancelled by a kill switch
+(`command.cancelled_by_kill_switch`, and `command.acknowledged_after_cancel`
+if the device had already acted).
 
 Not built yet: the agent acknowledges commands but does not execute them;
+access control on the agent's key file
+on Windows (see below);
 tier 2 actions do not yet lapse when unconfirmed; human sign-in (API callers
 use bearer tokens); the web apps, AI operator, integrations, ticketing,
 detections and cloud infrastructure.
@@ -30,7 +41,8 @@ detections and cloud infrastructure.
 ## Running the checks
 
 Requires Node 22, pnpm 10, Go 1.23 or later, and a Postgres 16 superuser
-connection for the database tests.
+connection for the database tests. The smoke test also needs `jq`, `curl`
+and `psql`.
 
 ```sh
 pnpm install
@@ -43,10 +55,16 @@ pnpm test:go     # gateway and agent
 DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cyreva_smoke scripts/smoke.sh
 ```
 
+The smoke test listens on 127.0.0.1:18080 (API) and :18443 (gateway); set
+`SMOKE_API_PORT` and `SMOKE_GATEWAY_PORT` to change them. It ends by checking
+that both commands reached status `delivered` and that the audit log holds
+their `command.delivered` entries.
+
 ## Running it locally
 
 ```sh
 export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cyreva_dev
+export CYREVA_ALLOW_PRIVILEGED_DB=1     # developer machine only; see below
 pnpm --filter @cyreva/db bootstrap      # migrates; prints a clinic ID and three API tokens
 pnpm --filter @cyreva/api start         # core API on :8080
 go run ./services/gateway/cmd/gateway   # agent gateway on :8443
@@ -58,5 +76,31 @@ curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
 go run ./agent/cmd/cyreva-agent -enrol-token <token> -once
 ```
 
+`CYREVA_ALLOW_PRIVILEGED_DB=1` tells the API and the gateway to start even
+though `DATABASE_URL` names a privileged database role (a superuser, as
+above). Without it they refuse such a role, because it bypasses row-level
+security and the gateway's no-table-access restriction. Never set it outside
+a developer machine or the smoke test.
+
 The bootstrap script, the plain-HTTP listeners and running services as a
 database superuser are for a developer machine only.
+
+### Agent files
+
+The agent keeps two files, by default in the directory it is started from:
+
+| File | Contents |
+|---|---|
+| `cyreva-identity.json` (`-identity`) | Device ID and the device's private key. Mode 0600; on macOS and Linux the agent refuses to use it if other users can read it. |
+| `cyreva-identity.inbox.json` | Next to the identity file, named after it. Command IDs still to be acknowledged and IDs already seen. Mode 0600, written atomically. No secrets. |
+
+Because of the inbox file, an agent run with `-once` acknowledges at its next
+run what the previous run received, and does not report a re-sent command as
+new. A corrupt inbox file is logged and replaced; the gateway then hands the
+unacknowledged commands over again after its lease. The agent sends at most
+256 acknowledgements per check-in and carries the rest to the next one.
+
+On Windows neither file is access-restricted yet: file modes do nothing
+there and the agent sets no ACL, so any user who can read the directory can
+copy the device key. Until that is fixed, install the agent only in a
+directory that the service account alone can read.

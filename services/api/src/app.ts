@@ -52,15 +52,45 @@ function sameParams(a: Record<string, string>, b: Record<string, string>): boole
   return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k] === b[k]);
 }
 
+/** In-flight action and approve requests allowed per clinic in this process. */
+const DEFAULT_MAX_IN_FLIGHT_PER_CLINIC = 4;
+const KILL_SWITCH_ATTEMPTS = 5;
+
 export interface AppOptions {
   /** Separate pool for token lookups, so busy clinics cannot starve sign-in. */
   authPool?: pg.Pool;
+  /** Reserved pool for the kill switch, so it never queues behind ordinary requests. */
+  controlPool?: pg.Pool;
+  maxInFlightPerClinic?: number;
   logger?: boolean | object;
 }
 
-function httpError(statusCode: number, message: string): Error {
-  return Object.assign(new Error(message), { statusCode });
+function httpError(statusCode: number, message: string, extra: object = {}): Error {
+  return Object.assign(new Error(message), { statusCode }, extra);
 }
+
+/** Deadlock victim or lock wait timed out: safe to run the transaction again. */
+function isLockError(err: unknown): boolean {
+  const code = (err as { code?: string }).code;
+  return code === "40P01" || code === "55P03";
+}
+
+/** The database is busy or the connection went away; the caller should retry. */
+function isBusyError(err: { code?: string; message: string }): boolean {
+  const code = err.code ?? "";
+  return (
+    isLockError(err) ||
+    code === "57014" ||
+    /^57P0[123]$/.test(code) ||
+    code.startsWith("08") ||
+    ["ECONNRESET", "ECONNREFUSED", "EPIPE"].includes(code) ||
+    /timeout exceeded when trying to connect|Connection terminated|connection error and is not queryable/.test(
+      err.message,
+    )
+  );
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface ClinicRow {
   id: string;
@@ -116,24 +146,30 @@ async function resolveTarget(
 
 /**
  * Takes the per-clinic decision lock, then reads everything the engine needs.
- * The kill switch is read after the lock, so a decision that waited in the
- * queue sees a switch that was turned on while it waited.
+ * The clinic row is read FOR SHARE and held to the end of the transaction:
+ * a kill-switch or autonomy change that is open but not committed makes the
+ * decision wait and then see the new value, and a change that arrives during
+ * the decision waits until the decision has committed.
  */
 async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<PolicyContext> {
   await c.query("select pg_advisory_xact_lock(hashtextextended($1, 1))", [clinic.id]);
-  const now = (await c.query<{ now: Date }>("select clock_timestamp() as now")).rows[0]!.now;
   const clinicKill = (
-    await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from clinics where id = $1", [clinic.id])
+    await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from clinics where id = $1 for share", [
+      clinic.id,
+    ])
   ).rows[0]!.ai_kill_switch;
+  const now = (await c.query<{ now: Date }>("select clock_timestamp() as now")).rows[0]!.now;
   const global = (await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from platform_settings"))
     .rows[0]!.ai_kill_switch;
   const autonomy = await c.query<{ action: string }>(
     "select action from clinic_autonomy where clinic_id = $1",
     [clinic.id],
   );
+  // A request cancelled by the kill switch was still decided, and its command
+  // may have reached the device, so it keeps counting towards the limit.
   const recent = await c.query<{ action: string; target_id: string; created_at: Date }>(
     `select action, target_id, created_at from action_requests
-     where clinic_id = $1 and requested_by = 'ai_operator' and status = 'dispatched'
+     where clinic_id = $1 and requested_by = 'ai_operator' and status in ('dispatched', 'cancelled')
        and created_at >= $2`,
     [clinic.id, new Date(now.getTime() - DEFAULT_LIMITS.windowMs)],
   );
@@ -172,6 +208,47 @@ async function queueCommand(
   );
 }
 
+/**
+ * Cancels the clinic's AI-requested commands not yet confirmed delivered.
+ * Takes the audit lock first, the order a device check-in uses once it holds
+ * that lock, so the two rarely wait on each other.
+ */
+async function cancelAiCommands(c: pg.ClientBase, clinicId: string): Promise<{ id: string; was: string }[]> {
+  await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [clinicId]);
+  const r = await c.query<{ id: string; was: string; action_request_id: string }>(
+    `with pending as (
+       select c.id, c.status as was, c.action_request_id from commands c
+       join action_requests ar on ar.id = c.action_request_id
+       where c.clinic_id = $1 and c.status in ('queued', 'sent')
+         and ar.requested_by = 'ai_operator'
+       for update of c)
+     update commands c set status = 'cancelled' from pending
+     where c.id = pending.id
+     returning c.id, pending.was, c.action_request_id`,
+    [clinicId],
+  );
+  await c.query("update action_requests set status = 'cancelled' where id = any($1::uuid[])", [
+    r.rows.map((x) => x.action_request_id),
+  ]);
+  return r.rows.map((x) => ({ id: x.id, was: x.was }));
+}
+
+/**
+ * A checked-out client reports a lost connection as an 'error' event on
+ * itself, and the pool only listens while the client is idle. With no
+ * listener Node treats the event as fatal.
+ */
+const lostClients = new WeakSet<object>();
+const guardedPools = new WeakSet<pg.Pool>();
+
+function guardClient(client: pg.PoolClient, log: (err: Error) => void): void {
+  if (client.listenerCount("error") > 0) return;
+  client.on("error", (err) => {
+    lostClients.add(client);
+    log(err);
+  });
+}
+
 const clinicParams = {
   type: "object",
   required: ["clinicId"],
@@ -180,6 +257,8 @@ const clinicParams = {
 
 export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance {
   const authPool = opts.authPool ?? pool;
+  const controlPool = opts.controlPool ?? pool;
+  const maxInFlight = opts.maxInFlightPerClinic ?? DEFAULT_MAX_IN_FLIGHT_PER_CLINIC;
   const app = Fastify({
     bodyLimit: 64 * 1024,
     logger: opts.logger ?? false,
@@ -188,12 +267,26 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
 
-  app.setErrorHandler((err: Error & { statusCode?: number; code?: string }, req, reply) => {
+  const logLost = (err: Error) => app.log.error({ err }, "database connection failed");
+  for (const p of new Set([pool, authPool, controlPool])) {
+    if (guardedPools.has(p)) continue;
+    guardedPools.add(p);
+    p.on("connect", (client) => guardClient(client, logLost));
+    p.on("error", logLost);
+  }
+
+  /** Checks a client out; one whose connection has failed is discarded on release. */
+  async function checkout(from: pg.Pool): Promise<{ client: pg.PoolClient; done: () => void }> {
+    const client = await from.connect();
+    guardClient(client, logLost); // covers clients created before buildApp
+    return { client, done: () => client.release(lostClients.has(client) ? true : undefined) };
+  }
+
+  app.setErrorHandler((err: Error & { statusCode?: number; code?: string; retryAfter?: number }, req, reply) => {
     let status = err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
-    // Database busy: pool exhausted, lock wait or statement timed out.
-    if (err.code === "55P03" || err.code === "57014" || /timeout exceeded when trying to connect/.test(err.message)) {
-      status = 503;
-    }
+    // Database busy or gone: pool exhausted, lock wait, deadlock, timeout, lost connection.
+    if (status === 500 && isBusyError(err)) status = 503;
+    if (err.retryAfter) void reply.header("retry-after", String(err.retryAfter));
     if (status >= 500) req.log.error({ err }, "request failed");
     if (status === 503) return void reply.status(503).send({ error: "busy, try again" });
     // Never send internal error text to the caller.
@@ -220,13 +313,22 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
     const header = req.headers.authorization ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     if (!token) throw httpError(401, "not authenticated");
-    const r = await authPool.query<{
-      principal_kind: Requester;
-      principal_id: string;
-      provider_id: string | null;
-      clinic_id: string | null;
-    }>("select * from auth_lookup_token($1)", [hashToken(token)]);
-    const row = r.rows[0];
+    // Runs as cyreva_app like everything else, so the login role needs no
+    // rights of its own.
+    const { client, done } = await checkout(authPool);
+    let row:
+      | { principal_kind: Requester; principal_id: string; provider_id: string | null; clinic_id: string | null }
+      | undefined;
+    try {
+      await client.query("begin; set local role cyreva_app");
+      row = (await client.query("select * from auth_lookup_token($1)", [hashToken(token)])).rows[0];
+      await client.query("commit");
+    } catch (err) {
+      await client.query("rollback").catch(() => {});
+      throw err;
+    } finally {
+      done();
+    }
     if (!row) throw httpError(401, "not authenticated");
     req.principal = {
       kind: row.principal_kind,
@@ -244,13 +346,14 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
   async function inClinic(
     req: FastifyRequest,
     fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>,
+    from: pg.Pool = pool,
   ): Promise<Reply> {
     const p = req.principal;
     const { clinicId } = req.params as { clinicId: string };
     if (!UUID.test(clinicId)) throw httpError(404, "clinic not found");
     if (p.clinicId && p.clinicId !== clinicId) throw httpError(404, "clinic not found");
     const scope: Scope = p.clinicId ? { clinicId: p.clinicId } : { providerId: p.providerId! };
-    const client = await pool.connect();
+    const { client, done } = await checkout(from);
     try {
       return await withScope(client, scope, async (c) => {
         // Bound how long one request can hold or wait for the clinic lock.
@@ -264,7 +367,43 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
         return fn(c, clinic);
       });
     } finally {
-      client.release();
+      done();
+    }
+  }
+
+  // One clinic's stuck lock must not take every handler connection: beyond a
+  // few in-flight decisions for a clinic, further ones are turned away.
+  const inFlight = new Map<string, number>();
+  async function limited<T>(req: FastifyRequest, fn: () => Promise<T>): Promise<T> {
+    const key = (req.params as { clinicId: string }).clinicId.toLowerCase();
+    const n = inFlight.get(key) ?? 0;
+    if (n >= maxInFlight) {
+      throw httpError(429, "too many requests in progress for this clinic", { retryAfter: 1 });
+    }
+    inFlight.set(key, n + 1);
+    try {
+      return await fn();
+    } finally {
+      const left = inFlight.get(key)! - 1;
+      if (left > 0) inFlight.set(key, left);
+      else inFlight.delete(key);
+    }
+  }
+
+  /** inClinic for the routes that take the decision lock, under the per-clinic cap. */
+  const decide = (req: FastifyRequest, fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>) =>
+    limited(req, () => inClinic(req, fn));
+
+  /** Runs a transaction again if it lost a deadlock or timed out waiting for a lock. */
+  async function retryOnLock<T>(fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (attempt >= KILL_SWITCH_ATTEMPTS || !isLockError(err)) throw err;
+        app.log.warn({ err, attempt }, "kill switch step hit a lock error, retrying");
+        await sleep(50 * attempt);
+      }
     }
   }
 
@@ -302,7 +441,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       if (!cleanText(body.targetId) || !cleanParams(params)) {
         throw httpError(400, "targetId and params must be plain text without control characters");
       }
-      const out = await inClinic(req, async (c, clinic) => {
+      const out = await decide(req, async (c, clinic) => {
         // policyContext takes the per-clinic lock, so two concurrent requests
         // cannot both slip under a blast-radius limit.
         const ctx = await policyContext(c, clinic);
@@ -397,7 +536,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       const seen = req.body as { action: string; targetId: string; params: Record<string, string> };
       const { actionId } = req.params as { actionId: string };
       if (!UUID.test(actionId)) throw httpError(404, "action not found");
-      const out = await inClinic(req, async (c, clinic) => {
+      const out = await decide(req, async (c, clinic) => {
         const ctx = await policyContext(c, clinic);
         const r = await c.query<{
           action: string;
@@ -536,35 +675,71 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       requireKind(req, "technician", "manager");
       const { on } = req.body as { on: boolean };
       const p = req.principal;
-      const out = await inClinic(req, async (c, clinic) => {
-        await c.query("update clinics set ai_kill_switch = $1 where id = $2", [on, clinic.id]);
-        // Turning the switch on also withdraws AI commands not yet confirmed
-        // delivered. This deliberately does not wait for the decision lock:
-        // the switch must never queue behind the requests it exists to stop.
-        // Anything that slips in afterwards is held back by the gateway.
-        let cancelled: { id: string; was: string }[] = [];
-        if (on) {
-          const r = await c.query<{ id: string; was: string; action_request_id: string }>(
-            `with pending as (
-               select c.id, c.status as was, c.action_request_id from commands c
-               join action_requests ar on ar.id = c.action_request_id
-               where c.clinic_id = $1 and c.status in ('queued', 'sent')
-                 and ar.requested_by = 'ai_operator'
-               for update of c)
-             update commands c set status = 'cancelled' from pending
-             where c.id = pending.id
-             returning c.id, pending.was, c.action_request_id`,
-            [clinic.id],
-          );
-          cancelled = r.rows.map((x) => ({ id: x.id, was: x.was }));
-          await c.query("update action_requests set status = 'cancelled' where id = any($1::uuid[])", [
-            r.rows.map((x) => x.action_request_id),
-          ]);
-        }
+      const detail = (cancelled: { id: string; was: string }[]) => ({
+        on,
         // "was: sent" means the device may already hold the command.
-        await audit(c, clinic.id, actorOf(p), "clinic.ai_kill_switch", { on, cancelled_commands: cancelled });
-        return { status: 200, body: { on, cancelledCommands: cancelled.length } };
+        cancelled_commands: cancelled,
       });
+      if (!on) {
+        // Turning off can fail and be retried safely, so it is one transaction.
+        // It sweeps again in case the sweep that followed "on" never finished.
+        const out = await retryOnLock(() =>
+          inClinic(
+            req,
+            async (c, clinic) => {
+              const was = (
+                await c.query<{ ai_kill_switch: boolean }>(
+                  "select ai_kill_switch from clinics where id = $1 for update",
+                  [clinic.id],
+                )
+              ).rows[0]!.ai_kill_switch;
+              await c.query("update clinics set ai_kill_switch = false where id = $1", [clinic.id]);
+              const cancelled = was ? await cancelAiCommands(c, clinic.id) : [];
+              await audit(c, clinic.id, actorOf(p), "clinic.ai_kill_switch", detail(cancelled));
+              return { status: 200, body: { on, cancelledCommands: cancelled.length } };
+            },
+            controlPool,
+          ),
+        );
+        return reply.status(out.status).send(out.body);
+      }
+      // Step 1: the switch itself, committed alone. It takes only the clinic
+      // row, so it waits for at most the one decision in progress and cannot
+      // be rolled back by anything the cancel step runs into.
+      await retryOnLock(() =>
+        inClinic(
+          req,
+          async (c, clinic) => {
+            await c.query("update clinics set ai_kill_switch = true where id = $1", [clinic.id]);
+            return { status: 200, body: null };
+          },
+          controlPool,
+        ),
+      );
+      // Step 2: withdraw AI commands not yet confirmed delivered, and audit.
+      // Every AI decision that saw the switch off has committed by now.
+      const out = await retryOnLock(() =>
+        inClinic(
+          req,
+          async (c, clinic) => {
+            // Blocks a concurrent "off" until this step is done; if one got in
+            // first it has already swept, and newer AI commands are legitimate.
+            const still = (
+              await c.query<{ ai_kill_switch: boolean }>(
+                "select ai_kill_switch from clinics where id = $1 for share",
+                [clinic.id],
+              )
+            ).rows[0]!.ai_kill_switch;
+            const cancelled = still ? await cancelAiCommands(c, clinic.id) : [];
+            await audit(c, clinic.id, actorOf(p), "clinic.ai_kill_switch", {
+              ...detail(cancelled),
+              ...(still ? {} : { superseded: true }),
+            });
+            return { status: 200, body: { on, cancelledCommands: cancelled.length } };
+          },
+          controlPool,
+        ),
+      );
       return reply.status(out.status).send(out.body);
     },
   );
@@ -591,6 +766,9 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       }
       const p = req.principal;
       const out = await inClinic(req, async (c, clinic) => {
+        // Conflicts with the FOR SHARE a decision holds, so no decision reads
+        // the autonomy list while this change is open.
+        await c.query("select 1 from clinics where id = $1 for no key update", [clinic.id]);
         if (granted) {
           await c.query(
             `insert into clinic_autonomy (clinic_id, action, granted_by) values ($1, $2, $3)
