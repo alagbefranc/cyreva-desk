@@ -1,0 +1,364 @@
+# Cyreva Desk: design and implementation plan
+
+Date: 2026-12-24
+Status: draft for review
+
+## 1. What we are building
+
+Cyreva Desk is a single platform that gives a small healthcare practice the
+IT and security functions it cannot staff itself:
+
+1. **Device management**: inventory, enrolment, patching, encryption, remote lock and wipe.
+2. **User lifecycle and access**: onboarding, offboarding, MFA and access reviews.
+3. **Threat detection and response**: endpoint alerts, vulnerabilities, incident workflow.
+4. **Compliance reporting**: HIPAA, PHIPA and PIPEDA control mapping with evidence.
+5. **End-user IT support**: ticketing, self-service portal, knowledge base.
+
+Decisions already made:
+
+| Decision | Choice |
+|---|---|
+| Primary customer | Small clinics and practices (roughly 5 to 100 staff, little or no IT) |
+| Scope | All five modules above |
+| Device approach | Own endpoint agent **and** integrations, both from the start |
+| Regulation | United States (HIPAA) and Canada (PHIPA, PIPEDA) from day one |
+
+### The main risk in these decisions
+
+Five modules, an own agent, integrations and two regulatory regimes is a
+large first release. Shipping all of it at once would take a small team well
+over a year before any clinic sees value. The plan therefore keeps every
+module in scope but delivers them as **four shippable releases**, each
+usable on its own (section 9). The architecture is built for the full scope
+from the first commit, so nothing is retrofitted later.
+
+## 2. Users
+
+| Persona | Needs |
+|---|---|
+| **Clinic staff** (nurse, receptionist, physician) | Get help fast, without knowing what is wrong. One button. |
+| **Clinic manager / privacy officer** | See that the clinic is safe and compliant; approve new hires and leavers; hand an auditor a report. Not technical. |
+| **Technician** (Cyreva staff or the clinic's outside IT person) | Work tickets, manage devices, respond to alerts across one or many clinics. |
+| **Auditor / insurer** | Read-only evidence of controls over a period. |
+
+Design consequence: the clinic-facing product must be plain-language and
+opinionated (secure defaults, few settings). The technician console can be
+dense.
+
+## 3. Product principles
+
+- **Secure by default.** A new clinic gets a healthcare baseline policy
+  (disk encryption, screen lock, patching, MFA) without configuring anything.
+- **One score, plain language.** The manager sees one security and compliance
+  score and a short list of "fix this next" items.
+- **Every action is evidence.** Anything the platform does or observes is
+  recorded once and reused for compliance reports.
+- **Minimise PHI.** The platform manages devices and accounts, not patient
+  records. It never reads EHR data. Tickets are the one place PHI can leak
+  in, so they get special handling (section 7).
+- **The agent is the most dangerous thing we ship.** It runs with high
+  privilege on clinic machines, so it does only allow-listed, signed actions.
+
+## 4. Architecture
+
+```
+ Clinic devices                    Cyreva cloud (per region: US, CA)
++------------------+   mTLS    +----------------------------------------+
+| Agent (Win/mac)  |<--------->| Agent gateway                          |
+|  - osquery       |           |   enrolment, check-in, command queue   |
+|  - posture       |           +-------------------+--------------------+
+|  - actions       |                               |
+|  - "Get help"    |           +-------------------v--------------------+
++------------------+           | Core API                               |
+                               |  devices | users | tickets | alerts    |
+ Browsers                      |  policies | compliance | audit log     |
++------------------+   HTTPS   +----+-----------+-----------+-----------+
+| Clinic portal    |<--------->|    |           |           |
+| Technician       |           | Postgres    Job queue   Object store
+| console          |           | (RLS per    (workers)   (evidence,
++------------------+           |  tenant)                 attachments)
+                               +----+-----------+-----------------------+
+                                    |
+                    +---------------v----------------+
+                    | Integration workers            |
+                    | Microsoft Graph (Entra, Intune,|
+                    | Defender), Google Workspace,   |
+                    | email, SMS                     |
+                    +--------------------------------+
+```
+
+### Key architectural decisions
+
+1. **Regional cells.** Two fully separate deployments, `us` and `ca`. A
+   tenant is created in one region and its data never leaves it. A thin
+   global layer holds only tenant-to-region routing and login discovery.
+   This is the simplest way to make a data-residency promise that is true.
+2. **Three-level tenancy: provider > clinic > site.** A "provider" is whoever
+   runs IT for a set of clinics (Cyreva itself at first). This costs little
+   now and means selling to MSPs later is a pricing change, not a rewrite.
+3. **Tenant isolation in the database.** Every table carries `tenant_id`;
+   Postgres row-level security enforces it, and the API also checks it.
+   Automated tests attempt cross-tenant reads on every endpoint.
+4. **One normalised device and user model, many sources.** A device record
+   is fed by our agent, by Intune, or by both. Each fact records its source
+   and time. Modules read the normalised model and never call a vendor API
+   directly.
+5. **Append-only audit and evidence log.** Hash-chained, written by every
+   module. Compliance reports are queries over it.
+6. **Event-driven modules.** Modules publish events (`device.noncompliant`,
+   `user.offboarded`, `alert.opened`) and react to each other. Example: a
+   critical alert opens a ticket automatically; an approved offboarding
+   ticket triggers account disablement.
+
+## 5. Modules
+
+### 5.1 Device management
+
+- Enrolment by install link, email invitation, or Intune push.
+- Inventory: hardware, OS, installed software, disk encryption, firewall,
+  screen lock, antivirus state, last check-in, assigned user.
+- Policy baselines with drift detection and auto-remediation where safe.
+- OS and third-party patching with maintenance windows (clinic hours aware).
+- Actions: lock, restart, run approved script, isolate from network, wipe.
+- Lost or stolen device workflow that feeds the breach risk assessment.
+
+Platform coverage:
+
+| Platform | Own agent | Via integration |
+|---|---|---|
+| Windows 10/11 | Full | Intune, Defender |
+| macOS | Posture, patching, scripts | Lock and wipe through MDM (Intune or Apple Business Manager) |
+| iOS, Android | None | Intune only |
+| Medical and IoT devices | None | Discovery by network scan from an agent, inventory only |
+
+macOS lock and wipe, and all phone management, require the Apple and Google
+MDM protocols. We do not build an MDM server in this plan; we drive the
+clinic's existing one.
+
+### 5.2 User lifecycle and access
+
+- Directory sync from Microsoft Entra ID and Google Workspace.
+- Onboarding and offboarding as templated checklists by role
+  ("front desk", "physician", "locum"), with manager approval.
+- Offboarding automation: block sign-in, revoke sessions, reset password,
+  convert mailbox, reassign files, remove licences, recover devices. Each
+  destructive step is confirmed and logged.
+- MFA coverage, stale accounts, shared accounts and admin-role reports.
+- Quarterly access reviews the manager completes in a few clicks.
+
+### 5.3 Threat detection and response
+
+We do not attempt to build an antivirus or full EDR engine. Detection has
+three layers:
+
+1. **Ingest** alerts from Microsoft Defender for Business (the EDR most
+   small clinics already license through Microsoft 365 Business Premium).
+2. **Agent detections** from osquery telemetry using a curated rule set
+   (Sigma-style): new admin accounts, disabled protections, suspicious
+   persistence, ransomware precursors, unapproved remote-access tools.
+3. **Vulnerability matching** of the software inventory against CVE and
+   CISA Known Exploited Vulnerabilities feeds.
+
+Response: alert triage queue, severity scoring, one-click isolate, guided
+playbooks (phishing, ransomware, lost device, compromised account), and an
+incident record that captures the timeline needed for breach notification.
+
+### 5.4 Compliance reporting
+
+- A control library mapped to HIPAA Security Rule safeguards
+  (45 CFR 164.308, 164.310, 164.312), PHIPA (sections 12 and 13) and
+  PIPEDA (Principle 7, safeguards). One technical check can satisfy
+  controls in several frameworks.
+- Automated evidence from the other modules; manual attestation with file
+  upload for controls software cannot observe (policies, training, physical).
+- Guided security risk assessment, which HIPAA requires and most small
+  practices have never done properly.
+- Breach workflow with both regimes' rules: risk-of-harm assessment,
+  notification deadlines, regulator and individual notice templates
+  (HHS OCR in the US; the Information and Privacy Commissioner in Ontario).
+- Exportable auditor and cyber-insurance report for any date range.
+
+Frameworks are data, not code, so more provinces and states can be added
+without a release. Control wording needs review by healthcare privacy
+counsel in each country before it is sold as compliance support.
+
+### 5.5 End-user IT support
+
+- Ticket intake from email, web portal, and a "Get help" tray button in the
+  agent that attaches device diagnostics automatically.
+- Queues, priorities, SLAs, internal notes, canned replies, satisfaction rating.
+- Knowledge base with suggested articles before a ticket is submitted.
+- Service catalogue: new hire, leaver, new device, access request. These
+  forms start the automations in 5.1 and 5.2.
+- Tickets link to the device, user, alert or incident they concern.
+- Remote assistance: launch a session through an integrated tool at first
+  (section 12, open question 3).
+
+## 6. Endpoint agent
+
+| Aspect | Design |
+|---|---|
+| Language | Go, single static binary per platform, runs as a system service |
+| Telemetry | Embedded osquery for inventory and detection queries |
+| Identity | Device key pair generated at enrolment, stored in TPM or Secure Enclave; mutual TLS to the gateway |
+| Enrolment | Short-lived, single-clinic enrolment token |
+| Commands | Fixed allow-list of typed actions. No arbitrary remote shell. Scripts must come from a signed library |
+| Updates | Signed releases, staged rollout rings, automatic rollback on failed health check |
+| Offline | Local queue; policies keep enforcing without connectivity |
+| User interface | Tray app: status, "Get help", maintenance prompts |
+| Tamper resistance | Service protection, uninstall requires a console-issued code |
+
+Supply-chain requirements before the first external install: Windows code
+signing certificate, Apple Developer ID with notarisation, reproducible
+builds, release signing keys held in an HSM or cloud KMS, and an independent
+security review of the agent and gateway.
+
+## 7. Security and privacy of the platform itself
+
+- Encryption in transit (TLS 1.2 or later) and at rest; per-tenant keys for
+  attachments and integration secrets.
+- Console sign-in by SSO (Microsoft, Google) or passkey; MFA mandatory, no
+  exceptions for technicians.
+- Role-based access with least privilege; technician access to a clinic is
+  time-boxed and logged, and visible to the clinic manager.
+- Sensitive actions (wipe, mass offboarding, policy change) need a second
+  confirmation and, for wipe, a second approver.
+- Ticket PHI handling: warning at intake, pattern-based redaction of health
+  card numbers and SSNs, restricted attachment access, configurable retention.
+- Business Associate Agreement (US) and agent or service-provider agreement
+  under PHIPA (Canada) offered to every clinic; matching agreements signed
+  with each of our own subprocessors.
+- Programme targets: SOC 2 Type I at general availability, Type II within
+  the following year; annual penetration test; public vulnerability
+  disclosure policy.
+
+## 8. Technology choices
+
+| Layer | Choice | Reason |
+|---|---|---|
+| Web apps | Next.js with TypeScript | One codebase for portal and console |
+| Core API | TypeScript (Node), REST with OpenAPI | Shared types with the web apps |
+| Agent and gateway | Go | Static binaries, strong concurrency, good osquery ecosystem |
+| Database | Postgres with row-level security | Tenant isolation enforced in the database |
+| Queue and jobs | Postgres-backed queue at first | Fewer moving parts until scale demands more |
+| Object storage | S3-compatible, per region | Evidence files and attachments |
+| Hosting | One cloud provider with US and Canadian regions, HIPAA-eligible services under a BAA | Residency and compliance |
+| Auth | OIDC with Microsoft and Google, passkeys | Clinics already have one of these |
+| Infrastructure | Terraform, containers, CI with signed artefacts | Two identical regional cells |
+
+Managed Postgres platforms such as Supabase can be used if their HIPAA
+add-on and a Canadian region are confirmed under contract before any real
+clinic data is stored.
+
+Repository layout (monorepo):
+
+```
+apps/portal        clinic staff and manager web app
+apps/console       technician web app
+services/api       core API and workers
+services/gateway   agent gateway (Go)
+agent/             endpoint agent (Go)
+packages/db        schema, migrations, RLS policies
+packages/shared    types, event definitions, UI kit
+content/frameworks compliance control libraries (data)
+content/detections detection rules (data)
+infra/             Terraform for the regional cells
+docs/              plans, ADRs, threat model
+```
+
+## 9. Delivery plan
+
+Durations assume a team of about four engineers plus design and a
+part-time compliance adviser. Each release is usable by a pilot clinic.
+
+### Release 0: Foundations (about 6 weeks)
+
+- Monorepo, CI, environments, both regional cells from Terraform.
+- Tenancy model, auth, roles, row-level security with cross-tenant tests.
+- Audit and evidence log, event bus, job runner.
+- Threat model and architecture decision records.
+- Agent skeleton: enrol, mutual TLS check-in, signed self-update, on Windows.
+
+Exit test: a test device enrols in each region and a cross-tenant access
+test suite passes in CI.
+
+### Release 1: See and support (about 10 weeks)
+
+- Microsoft 365 connection: users, devices, MFA status, Defender alerts.
+- Agent inventory and posture on Windows and macOS.
+- Device and user lists, clinic security score, "fix next" list.
+- Ticketing: email and portal intake, queues, SLAs, tray "Get help".
+
+Exit test: three pilot clinics run daily support through the product and
+see every device and account in one place.
+
+### Release 2: Manage and automate (about 10 weeks)
+
+- Policy baselines, drift detection, auto-remediation.
+- Patching with maintenance windows.
+- Device actions including lock, isolate and wipe with dual approval.
+- Onboarding and offboarding automations driven from the service catalogue.
+- Google Workspace connection.
+- Knowledge base.
+
+Exit test: a pilot clinic onboards and offboards a staff member end to end
+without a technician touching an admin centre.
+
+### Release 3: Defend and prove (about 10 weeks)
+
+- Agent detection rules, vulnerability matching, alert triage queue.
+- Incident records and response playbooks.
+- Control libraries for HIPAA, PHIPA and PIPEDA with automated evidence.
+- Risk assessment wizard, breach workflow, auditor report export.
+- Access reviews.
+
+Exit test: a pilot clinic produces an auditor-ready report, and a simulated
+ransomware precursor on a test device is detected, isolated and recorded as
+an incident.
+
+### Before general availability
+
+Independent penetration test and agent security review, SOC 2 Type I,
+privacy counsel sign-off on control libraries in both countries, BAA and
+PHIPA agreement templates, status page and on-call rota.
+
+## 10. First steps in this repository
+
+1. Scaffold the monorepo layout in section 8 with CI (lint, type-check, test).
+2. Write the first ADRs: regional cells, tenancy model, agent command model.
+3. Write the threat model for the agent and gateway.
+4. Create the core schema: providers, clinics, sites, users, memberships,
+   devices, device facts, events, audit log; with RLS policies and tests.
+5. Implement auth and role checks in the API.
+6. Build the Windows agent skeleton and the gateway enrolment handshake.
+7. Stand up the `us` and `ca` staging cells.
+
+## 11. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Scope too wide for the team | Four releases; each one sellable; cut within a release rather than slip it |
+| Agent compromise harms every clinic at once | Allow-listed actions, signed updates in rings, HSM-held keys, external review, kill switch |
+| Building detection that is worse than free alternatives | Ingest Defender first; own rules cover posture and healthcare-specific gaps only |
+| Compliance claims create legal exposure | Product "supports" compliance and never "certifies" it; counsel reviews control text |
+| Clinics lack Microsoft 365 Business Premium | Agent provides a baseline without it; licence guidance during onboarding |
+| Integration API changes and throttling | All vendor calls isolated in integration workers behind the normalised model |
+| PHI enters tickets | Redaction, retention limits, restricted access, staff guidance at intake |
+| Small clinics will not self-serve | Provider tier lets Cyreva or a partner technician run it for them |
+
+## 12. Open questions
+
+1. **Who answers the tickets and alerts?** A clinic with no IT staff cannot
+   operate a helpdesk or triage alerts itself. Is Cyreva selling software
+   only, or a managed service with its own technicians? The plan assumes a
+   managed service run through the provider tier. This is the decision with
+   the largest effect on pricing, staffing and the roadmap.
+2. **After-hours security monitoring.** Run it in house, partner with a
+   managed detection provider, or offer business-hours only at launch?
+3. **Remote assistance.** Integrate an existing tool, or build it into the
+   agent later? Building it enlarges the agent's attack surface considerably.
+4. **Canadian scope.** Ontario (PHIPA) first, or also Alberta (HIA) and
+   British Columbia at launch?
+5. **Pricing unit.** Per device, per staff member, or per clinic?
+6. **Hosting provider** and whether a managed Postgres platform is acceptable
+   under the required agreements.
