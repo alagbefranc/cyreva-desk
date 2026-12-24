@@ -1912,7 +1912,7 @@ describe("audit chain", () => {
     for (const c of clinics) {
       expect((await q<{ v: string | null }>("select audit_log_verify($1) as v", [c.id]))[0]!.v, c.id).toBeNull();
     }
-    const events = await q<{ event: string }>("select distinct event from audit_log where event like 'integration.%' order by 1");
+    const events = await q<{ event: string }>("select distinct event from audit_log where event like 'integration.%' order by event collate \"C\"");
     expect(events.map((e) => e.event)).toEqual([
       "integration.confirm_refused",
       "integration.connect_refused",
