@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"regexp"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -16,7 +19,7 @@ import (
 )
 
 // PGStore talks to Postgres as the cyreva_gateway role, which has no table
-// access: it can only call the three gateway_* functions.
+// access: it can only call the four gateway_* functions.
 //
 // SET ROLE is not a boundary: the session can RESET ROLE back to its login.
 // So the login itself must be powerless: either cyreva_gateway, or a
@@ -26,14 +29,60 @@ type PGStore struct {
 	pool *pgxpool.Pool
 }
 
+// PGOptions bounds how long one gateway call may hold a pooled connection.
+// The zero value means the defaults.
+type PGOptions struct {
+	// LockTimeout is how long a call waits for any one lock, in practice the
+	// clinic's audit lock, before Postgres ends it with 55P03 and the gateway
+	// answers 503. It is set on every pooled session (lock_timeout).
+	LockTimeout time.Duration
+	// StatementTimeout ends a call that runs longer than this for any other
+	// reason (statement_timeout, 57014).
+	StatementTimeout time.Duration
+}
+
+const (
+	// DefaultLockTimeout is the lock wait the API's own transactions allow.
+	DefaultLockTimeout      = 5 * time.Second
+	DefaultStatementTimeout = 12 * time.Second
+	// MinPoolConns is the pool size used unless the connection string sets
+	// pool_max_conns. pgx would otherwise take max(4, number of CPUs). See
+	// Limits in server.go for what the size has to cover.
+	MinPoolConns = 8
+)
+
+// deadlockAttempts is how often a call is made when Postgres ends it as a
+// deadlock victim.
+const deadlockAttempts = 3
+
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 func NewPGStore(ctx context.Context, databaseURL string) (*PGStore, error) {
+	return NewPGStoreWith(ctx, databaseURL, PGOptions{})
+}
+
+func NewPGStoreWith(ctx context.Context, databaseURL string, opts PGOptions) (*PGStore, error) {
+	if opts.LockTimeout <= 0 {
+		opts.LockTimeout = DefaultLockTimeout
+	}
+	if opts.StatementTimeout <= 0 {
+		opts.StatementTimeout = DefaultStatementTimeout
+	}
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
+	if !strings.Contains(databaseURL, "pool_max_conns") && cfg.MaxConns < MinPoolConns {
+		cfg.MaxConns = MinPoolConns
+	}
 	cfg.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		// Session settings, so they hold for every call made on this
+		// connection. Neither needs a privilege.
+		if _, err := c.Exec(ctx, "select set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+			fmt.Sprintf("%dms", opts.LockTimeout.Milliseconds()),
+			fmt.Sprintf("%dms", opts.StatementTimeout.Milliseconds())); err != nil {
+			return err
+		}
 		_, err := c.Exec(ctx, "set role cyreva_gateway")
 		return err
 	}
@@ -99,14 +148,17 @@ func (s *PGStore) RequireRestrictedLogin(ctx context.Context, allowPrivileged bo
 
 func (s *PGStore) Enrol(ctx context.Context, token string, d Device) (string, error) {
 	var id *string
-	err := s.pool.QueryRow(ctx, "select gateway_enrol($1, $2, $3, $4)::text",
-		hashToken(token), d.Hostname, d.Platform, []byte(d.PublicKey)).Scan(&id)
+	err := againAfterDeadlock(ctx, func() error {
+		id = nil
+		return s.pool.QueryRow(ctx, "select gateway_enrol($1, $2, $3, $4)::text",
+			hashToken(token), d.Hostname, d.Platform, []byte(d.PublicKey)).Scan(&id)
+	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return "", ErrKeyInUse
 	}
 	if err != nil {
-		return "", err
+		return "", mapCheckinError(err)
 	}
 	if id == nil {
 		return "", ErrTokenInvalid
@@ -133,7 +185,33 @@ func (s *PGStore) Device(ctx context.Context, id string) (Device, error) {
 	return d, nil
 }
 
+// againAfterDeadlock runs fn, and runs it again, up to deadlockAttempts
+// times in all, while Postgres ends it as a deadlock victim. Each gateway
+// function is one statement, so a deadlock leaves nothing behind and the
+// call can simply be made again. It waits a short, uneven time first, so
+// that two calls that collided do not meet again at once. The lock order
+// (ADR 0008) makes a deadlock unreachable for the product's own
+// transactions; this is a second line, for a session outside that order.
+func againAfterDeadlock(ctx context.Context, fn func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := fn()
+		var pgErr *pgconn.PgError
+		if attempt >= deadlockAttempts || !errors.As(err, &pgErr) || pgErr.Code != "40P01" {
+			return err
+		}
+		pause := time.Duration(attempt) * (20*time.Millisecond + rand.N(60*time.Millisecond))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pause):
+		}
+	}
+}
+
 func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string, results []protocol.CommandResult) ([]protocol.Command, error) {
+	if !protocol.ValidNonce(nonce) {
+		return nil, ErrNonceInvalid
+	}
 	if !uuidPattern.MatchString(deviceID) {
 		return nil, ErrDeviceUnknown
 	}
@@ -160,26 +238,57 @@ func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx,
-		"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb, $4::uuid[], $5::jsonb)",
-		deviceID, nonce, string(factsJSON), acks, string(resultsJSON))
+	var cmds []protocol.Command
+	err = againAfterDeadlock(ctx, func() error {
+		cmds = nil
+		rows, err := s.pool.Query(ctx,
+			"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb, $4::uuid[], $5::jsonb)",
+			deviceID, nonce, string(factsJSON), acks, string(resultsJSON))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var c protocol.Command
+			var params []byte
+			if err := rows.Scan(&c.ID, &c.Action, &params); err != nil {
+				return err
+			}
+			if err := json.Unmarshal(params, &c.Params); err != nil {
+				return err
+			}
+			cmds = append(cmds, c)
+		}
+		return rows.Err()
+	})
 	if err != nil {
 		return nil, mapCheckinError(err)
 	}
-	defer rows.Close()
-	var cmds []protocol.Command
-	for rows.Next() {
-		var c protocol.Command
-		var params []byte
-		if err := rows.Scan(&c.ID, &c.Action, &params); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(params, &c.Params); err != nil {
-			return nil, err
-		}
-		cmds = append(cmds, c)
+	return cmds, nil
+}
+
+func (s *PGStore) OpenTicket(ctx context.Context, deviceID, nonce, subject, details string) (Ticket, error) {
+	// Checked here first, in the order MemoryStore uses: Postgres cannot even
+	// receive a NUL or invalid UTF-8. The function checks the same rules again.
+	if !protocol.ValidNonce(nonce) {
+		return Ticket{}, ErrNonceInvalid
 	}
-	return cmds, mapCheckinError(rows.Err())
+	if !ValidTicketText(subject, details) {
+		return Ticket{}, ErrTicketInvalid
+	}
+	if !uuidPattern.MatchString(deviceID) {
+		return Ticket{}, ErrDeviceUnknown
+	}
+	var t Ticket
+	err := againAfterDeadlock(ctx, func() error {
+		return s.pool.QueryRow(ctx,
+			"select ticket_id::text, ticket_number from gateway_open_ticket($1, $2, $3, $4)",
+			deviceID, nonce, subject, details).Scan(&t.ID, &t.Number)
+	})
+	if err != nil {
+		return Ticket{}, mapCheckinError(err)
+	}
+	return t, nil
 }
 
 func mapCheckinError(err error) error {
@@ -192,7 +301,20 @@ func mapCheckinError(err error) error {
 			return ErrDeviceUnknown
 		case "CY003":
 			return ErrTooOften
+		case "CY004":
+			return ErrTicketRate
+		case "CY005":
+			return ErrTicketInvalid
+		case "CY006":
+			return ErrNonceInvalid
+		case "40P01", "55P03", "57014":
+			// Still a deadlock victim after every attempt, a lock wait that
+			// ran out, or the statement timeout.
+			return ErrBusy
 		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err) {
+		return ErrBusy
 	}
 	return err
 }

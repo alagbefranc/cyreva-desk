@@ -4,6 +4,11 @@
 # device through an AI isolation and a manager-approved wipe, up to the
 # agent's reported results and the command.delivered audit entries. The agent
 # runs in observe mode (its default): nothing on this machine is changed.
+# Then the agent opens a support ticket through the gateway, the AI operator
+# answers it, and the manager sees the answer but not the internal note.
+# It ends with one pass of the connector over an account command. No clinic is
+# connected to Microsoft 365 here, so the connector has nothing to call and
+# makes no network request.
 #
 # Needs: DATABASE_URL (privileged, pointing at an EMPTY database), jq, curl,
 # psql. Ports: SMOKE_API_PORT (default 18080), SMOKE_GATEWAY_PORT (18443).
@@ -18,7 +23,7 @@ cleanup() { kill "${pids[@]}" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 fail() {
   echo "SMOKE FAILED: $*" >&2
-  for l in api gateway; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
+  for l in api gateway connector; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
   exit 1
 }
 expect() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok   $1"; }
@@ -112,4 +117,60 @@ expect "isolate in observe mode ends simulated" "$(result "$isolate_id" resultSt
 expect "isolate result says nothing was changed" "$(result "$isolate_id" resultDetail)" "observe mode: nothing was changed"
 expect "wipe is refused by the agent" "$(result "$wipe_id" resultStatus)" refused
 expect "wipe refusal says why" "$(result "$wipe_id" resultDetail)" "not supported by this agent version"
+
+# A support ticket, opened on the clinic computer with the device's key. Both
+# texts go in on standard input, so they are not in the process list.
+ticket_text="The label printer stopped. SMOKE-PATIENT-TEXT"
+requests_before=$(sql "select count(*) from action_requests where clinic_id = '$clinic'")
+printf 'Label printer will not print\n%s\n' "$ticket_text" \
+  | "$work/agent" ticket -gateway "http://127.0.0.1:$gw_port" -identity "$work/identity.json" -subject - -details - > "$work/t1.log" 2>&1 \
+  || fail "agent could not open a ticket: $(cat "$work/t1.log")"
+expect "agent reports the ticket number and none of its text" "$(cat "$work/t1.log")" "ticket #1 opened"
+ticket=$(call "$ai" GET "/tickets?status=open" | jq -r '.tickets[0].id')
+opened=$(call "$ai" GET "/tickets/$ticket")
+expect "ticket is linked to the device and came through the agent" \
+  "$(jq -r '[.ticket.number, .ticket.openedVia, .ticket.deviceId, .ticket.status] | join(" ")' <<<"$opened")" "1 agent $device open"
+expect "the AI operator gets the text marked untrusted" \
+  "$(jq -c '[.ticket.subject.untrusted, .messages[0].body.untrusted, .messages[0].authorKind]' <<<"$opened")" '[true,true,"staff"]'
+expect "the text arrived as typed" "$(jq -r '.messages[0].body.text' <<<"$opened")" "$ticket_text"
+expect "AI operator replies publicly" \
+  "$(call "$ai" POST "/tickets/$ticket/messages" '{"body":"Please switch the printer off and on again."}' | jq -r '.ticket.firstResponseAt != null')" true
+expect "technician adds an internal note" \
+  "$(call "$tech" POST "/tickets/$ticket/messages" '{"body":"SMOKE-INTERNAL third printer fault this month","visibility":"internal"}' | jq -r .message.visibility)" internal
+expect "a manager cannot write an internal note" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $mgr" -H 'content-type: application/json' "$api/v1/clinics/$clinic/tickets/$ticket/messages" -d '{"body":"x","visibility":"internal"}')" 403
+seen=$(call "$mgr" GET "/tickets/$ticket")
+expect "manager sees the request and the reply" \
+  "$(jq -r '[.messages[] | .authorKind + "/" + .visibility] | join(" ")' <<<"$seen")" "staff/public ai_operator/public"
+grep -q "SMOKE-INTERNAL" <<<"$seen" && fail "manager was shown the internal note"
+expect "provider side sees the note" "$(call "$tech" GET "/tickets/$ticket" | jq -r '.messages | length')" 3
+resolved=$(call "$ai" PATCH "/tickets/$ticket" '{"status":"resolved"}')
+expect "AI operator resolves the ticket" "$(jq -r '[.ticket.status, (.ticket.resolvedAt != null)] | join(" ")' <<<"$resolved")" "resolved true"
+expect "each ticket step is in the audit log" \
+  "$(sql "select string_agg(event, ' ' order by seq) from audit_log where clinic_id = '$clinic' and detail->>'ticket_id' = '$ticket'")" \
+  "ticket.opened ticket.message ticket.message ticket.status_changed"
+expect "the audit log holds none of the ticket's text" \
+  "$(sql "select count(*) from audit_log where detail::text ~ 'SMOKE-|printer'")" 0
+grep -q "SMOKE-\|printer" "$work/api.log" "$work/gateway.log" && fail "ticket text was written to a service log"
+echo "ok   ticket text is in no service log"
+expect "the ticket created no action request" \
+  "$(sql "select count(*) from action_requests where clinic_id = '$clinic'")" "$requests_before"
+
+# An account command is work for the connector, never for a device.
+expect "Microsoft 365 is not configured on this API and the clinic has no link" \
+  "$(call "$mgr" GET /integrations/microsoft365 | jq -c .)" '{"configured":false,"integration":null}'
+user=$(sql "select id from users where clinic_id = '$clinic' order by created_at limit 1")
+lock=$(call "$tech" POST /actions "{\"action\":\"account.lock\",\"targetId\":\"$user\"}")
+expect "technician's account lock is dispatched" "$(jq -r .status <<<"$lock")" dispatched
+lock_id=$(jq -r .id <<<"$lock")
+# A made-up client ID and secret: the connector needs a configuration to
+# start and, with no connected clinic, never uses it.
+M365_CLIENT_ID=00000000-0000-4000-8000-000000000000 M365_CLIENT_SECRET="smoke-$(head -c 18 /dev/urandom | base64 | tr -d '/+=')" \
+  node --experimental-strip-types services/connector/src/main.ts --once > "$work/connector.log" 2>&1 \
+  || fail "connector pass failed"
+grep -q "OBSERVE MODE" "$work/connector.log" || fail "connector did not announce observe mode"
+expect "connector refuses the lock: no Microsoft 365 link" "$(result "$lock_id" resultStatus)" refused
+expect "connector says why" "$(result "$lock_id" resultDetail)" "Microsoft 365 is not connected for this clinic"
+expect "the account command was never sent to the device" \
+  "$(sql "select count(*) from audit_log where clinic_id = '$clinic' and actor = 'gateway' and detail->>'action' like 'account.%'")" 0
 echo "smoke test passed"

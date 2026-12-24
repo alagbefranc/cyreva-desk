@@ -10,9 +10,11 @@ manager. See the [design and plan](docs/plans/2026-12-24-cyreva-desk-design.md).
 |---|---|
 | `packages/policy-engine` | The fixed rule engine that decides whether any requested action may run: tiers, approvals, blast-radius limits, kill switch |
 | `packages/db` | Postgres schema, row-level security for tenant isolation, hash-chained audit log, migration runner, development bootstrap |
-| `services/api` | Core API: action requests judged by the policy engine, manager approval, command queue, device list, enrolment tokens, kill switch, autonomy grants |
-| `services/gateway` | Agent gateway: device enrolment and signed check-ins, backed by Postgres through a role with no table access (Go) |
-| `agent` | Endpoint agent: enrol, store identity, check in, report inventory, carry out a closed list of commands and report each result (Go; builds for Windows, macOS, Linux) |
+| `services/api` | Core API: action requests judged by the policy engine, manager approval, command queue, device list, enrolment tokens, kill switch, autonomy grants, support tickets |
+| `services/gateway` | Agent gateway: device enrolment, signed check-ins and tickets opened from a clinic computer, backed by Postgres through a role with no table access (Go) |
+| `packages/m365` | Microsoft Graph client for the Microsoft 365 connection: app-only tokens per tenant, paging, throttling, the read calls for sync and three account actions. Written without access to Microsoft's documentation and **never run against real Microsoft 365** |
+| `services/connector` | Worker that syncs each connected clinic's Microsoft 365 accounts and managed devices and carries out queued account commands, through a database role with no table access. Observe mode unless started with `--enforce` |
+| `agent` | Endpoint agent: enrol, store identity, check in, report inventory, carry out a closed list of commands and report each result, open a support ticket (Go; builds for Windows, macOS, Linux) |
 | `internal/protocol` | Wire types and request signing shared by agent and gateway |
 | `docs/adr` | Architecture decision records |
 
@@ -26,6 +28,11 @@ check-in. The result also acknowledges the command, and only then is it
 marked delivered. `GET /v1/clinics/<id>/actions` shows the result as
 `resultStatus` and `resultDetail`.
 
+Account actions (`account.lock`, `account.unlock`,
+`account.revoke_sessions`) take the same path up to the queue, but their
+target is a user, and the connector, not a device, claims them. See
+"Microsoft 365" below.
+
 What the audit log records: enrolment token creation, device enrolment,
 every action request with the policy decision, approvals and refused
 approvals, autonomy changes, the AI kill switch, every hand-over of a command
@@ -33,7 +40,19 @@ to a device (`command.sent`, including re-sends), its acknowledgement
 (`command.delivered`), the result the device reported (`command.result`),
 and commands cancelled by a kill switch
 (`command.cancelled_by_kill_switch`, and `command.acknowledged_after_cancel`
-if the device had already acted).
+if the device had already acted). For Microsoft 365:
+`integration.connect_started`, `integration.consent_received`,
+`integration.connect_refused`, `integration.verify_started`,
+`integration.verify_refused`, `integration.sign_in_verified`,
+`integration.confirm_refused`, `integration.connected`,
+`integration.disconnected`, `integration.tenant_released`, each sync
+(`integration.synced`, counts only, or `integration.sync_failed`), and for
+account commands `command.sent`, `command.started`, `command.result`,
+`command.late_result`, `command.expired`, `command.result_after_cancel` and,
+once, when migration 0007 is applied, `command.cancelled_by_migration`. For tickets: `ticket.opened`,
+`ticket.message`, `ticket.status_changed`, `ticket.updated`,
+`ticket.assigned` and `ticket.linked`, with ids and sizes and never the
+ticket's text.
 
 Not built yet: `device.wipe` and `device.patch` on the agent (it refuses
 both); the Windows helper that locks the user's session; commands signed by
@@ -42,8 +61,17 @@ machine (see "What the agent does with a command");
 access control on the agent's key file
 on Windows (see below);
 tier 2 actions do not yet lapse when unconfirmed; human sign-in (API callers
-use bearer tokens); the web apps, AI operator, integrations, ticketing,
-detections and cloud infrastructure.
+use bearer tokens); the web apps, AI operator, integrations other than
+Microsoft 365, detections and cloud infrastructure. For tickets: email
+intake, the tray UI, attachments, SLA timers and alerts, the knowledge base,
+notifications, and replies from staff at a clinic computer; the full list is
+in [ADR 0008](docs/adr/0008-support-tickets.md). For Microsoft
+365: `account.reset_password` and the tier 2 and 3 account actions (the
+connector refuses them), a way for an organisation's real owner to dispute
+a link made to the wrong clinic, a second check before a newly linked
+organisation is acted on, last
+sign-in times, and any run against a real tenant; the full list is in
+[ADR 0007](docs/adr/0007-microsoft-365-connection.md).
 
 ## Running the checks
 
@@ -55,7 +83,7 @@ and `psql`.
 pnpm install
 export TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
 pnpm typecheck
-pnpm test        # policy engine and database isolation tests
+pnpm test        # policy engine, database, Graph client, API and connector
 pnpm test:go     # gateway and agent
 
 # end to end, with the real API, gateway and agent, against an EMPTY database
@@ -67,7 +95,13 @@ The smoke test listens on 127.0.0.1:18080 (API) and :18443 (gateway); set
 observe mode, so it changes nothing on the machine. It ends by checking that
 both commands reached status `delivered`, that the audit log holds their
 `command.delivered` entries, and that the API shows the isolation as
-`simulated` and the wipe as `refused`.
+`simulated` and the wipe as `refused`. Then the agent opens a support
+ticket through the gateway, the AI operator's token replies, a technician
+adds an internal note, the manager is shown the reply and not the note, and
+the ticket is resolved; the test checks that none of the ticket's text is in
+the audit log or the service logs. Last, it queues an account lock and
+runs the connector once: no clinic is connected to Microsoft 365, so the
+connector refuses the command and makes no network request.
 
 The agent's tests include one that loads the isolation rules with the real
 `nft` inside a throwaway network namespace. It needs Linux, root, `nft` and
@@ -101,6 +135,206 @@ a developer machine or the smoke test.
 
 The bootstrap script, the plain-HTTP listeners and running services as a
 database superuser are for a developer machine only.
+
+### Microsoft 365
+
+**Nothing here has been run against real Microsoft 365.** The tests use a
+fake Graph in this repository. Read
+[ADR 0007](docs/adr/0007-microsoft-365-connection.md) before registering the
+app: it lists the Graph permissions and the sign-in endpoints, claims and
+role ID (all from memory, to be checked against Microsoft's documentation),
+and what the connection flow still does not prove.
+
+Configuration, for the API and the connector alike. No value is ever stored
+in the database or logged.
+
+| Variable | Meaning |
+|---|---|
+| `M365_CLIENT_ID` | Application (client) ID of Cyreva's multi-tenant app registration |
+| `M365_CLIENT_CERTIFICATE_FILE` and `M365_CLIENT_CERTIFICATE_KEY_FILE` | PEM certificate and its RSA private key (preferred). Without `_FILE`, the PEM text itself |
+| `M365_CLIENT_SECRET_FILE` or `M365_CLIENT_SECRET` | A client secret instead of a certificate. Set one kind only |
+| `M365_REDIRECT_URI` | API only: `https://<api host>/v1/integrations/microsoft365/callback`, exactly as registered on the app. The consent and the administrator's sign-in both come back to it |
+| `TRUST_PROXY` | API only, optional. Which reverse proxies may name the client's address in `X-Forwarded-For`: a number of proxy hops (1 to 16), or a comma-separated list of proxy addresses or CIDR ranges, for example `10.0.0.0/8,127.0.0.1` (at most 32). Unset: the address is the TCP peer. Refused: `true`, any range wider than /8 (such as `0.0.0.0/0`, `::/0` or `0.0.0.0/1`), and IPv4-mapped IPv6 forms. A hop count is safe only if the API cannot be reached except through those proxies |
+
+With none of the `M365_` variables set, the API starts and its connection
+routes answer 503. With some set and others missing or wrong, it refuses to
+start; so it does, with a one-line message, on a `TRUST_PROXY` it cannot
+read or that is one of the refused values above.
+
+The callback route is limited per client address (20 a minute) and in total
+(300 a minute), counted in each API process. Behind a reverse proxy, set
+`TRUST_PROXY`: without it every caller has the proxy's address and they all
+share the allowance of one address. That is the default, and the API does
+not refuse to start in that state: it writes a warning to its log at start
+when `M365_REDIRECT_URI` is an `https://` address and `TRUST_PROXY` is
+unset.
+
+The API's request log holds the method and path of each request and never
+the query string, so the callback's `code` and `state` are not in it. A
+reverse proxy in front of the API keeps its own log; configure it the same
+way.
+
+Connecting takes three steps, and neither of the first two connects
+anything:
+
+```sh
+# 1. start; send consentUrl to the clinic's Microsoft administrator.
+#    When they have consented, the status is "unverified": nothing is
+#    synced or readable and no account command runs.
+curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
+  http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/connect
+
+# 2. ask for signInUrl; a Global Administrator of that same tenant opens it
+#    and signs in. They are shown the clinic and provider the sign-in was
+#    started for, and a one-time code (XXXX-XXXX). Still "unverified".
+curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
+  http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/verify
+
+# 3. the clinic's manager (not a technician) submits the code the
+#    administrator gave them: within 10 minutes, at most 5 attempts.
+#    Only then is the status "connected".
+curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" -H 'content-type: application/json' \
+  -d '{"code":"XXXX-XXXX"}' \
+  http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/confirm
+
+# a tenant stays reserved for its clinic, also after a disconnect or a move
+# to another tenant; a technician of the clinic's provider can list them, and
+# release one the clinic is not connected to
+curl -H "authorization: Bearer $TECH_TOKEN" \
+  http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/tenant-reservations
+curl -X DELETE -H "authorization: Bearer $TECH_TOKEN" \
+  http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/tenant-reservations/$TENANT
+
+# status, synced accounts and devices, disconnect
+curl -H "authorization: Bearer $MANAGER_TOKEN" http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365
+curl -H "authorization: Bearer $MANAGER_TOKEN" http://127.0.0.1:8080/v1/clinics/$CLINIC/identity-accounts
+curl -H "authorization: Bearer $MANAGER_TOKEN" http://127.0.0.1:8080/v1/clinics/$CLINIC/managed-devices
+curl -X DELETE -H "authorization: Bearer $MANAGER_TOKEN" http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365
+
+# the connector; DATABASE_URL must be a login made only to SET ROLE
+# cyreva_connector. At start the connector checks a list of things about it
+# (attributes, other roles, ADMIN option, privileges on tables and functions
+# in schema public, CREATE, ownership) and stops if one is found; what is
+# and is not checked is in ADR 0007
+DATABASE_URL=postgres://... node --experimental-strip-types services/connector/src/main.ts
+```
+
+The connector syncs every `CONNECTOR_SYNC_INTERVAL_SECONDS` (default 900)
+and looks for account commands every `CONNECTOR_COMMAND_INTERVAL_SECONDS`
+(default 5). `--once` does one pass of each and exits. Without `--enforce`
+it is in **observe mode**: it reads from Microsoft 365, reports every account
+command as `simulated`, and changes no account. With `--enforce` it carries
+out `account.lock`, `account.unlock` and `account.revoke_sessions`. In either
+mode:
+
+- It refuses to lock an account that is a direct member of one of five
+  directory roles (Global, Privileged Role, Privileged Authentication, User
+  and Security Administrator). Other administrator roles, roles held through
+  a group and roles a person is only eligible for are **not** seen, and such
+  an account can be locked.
+- It refuses when the user has no linked Microsoft 365 account or the clinic
+  is not connected, and checks both again, under the clinic's lock, just
+  before its first write: a clinic that disconnected or changed tenant after
+  the command was claimed is not touched.
+- It does not carry out a command that has waited more than 15 minutes
+  (`platform_settings.account_command_max_age_seconds`); that command is
+  cancelled and audited as `command.expired`. Applying migration 0007
+  cancels every account command that was queued before it.
+- It never runs a command twice, and gives one command at most 60 seconds
+  (never more than half of `command_lease_seconds`), retry waits included.
+  A command that was started and whose lease still ran out is recorded as
+  `failed`, "interrupted before completion". That record can be wrong: the
+  action may have taken effect. If the connector process that started it
+  reports afterwards, its result replaces the record
+  (`command.late_result`) and the stored account follows. If that process
+  died, the record stays `failed`, and the stored account's `enabled` flag
+  is corrected only by the next sync.
+- A lock that disabled the account but could not revoke its sessions is
+  recorded as `failed`, and the stored account is marked disabled at once.
+
+The database must be UTF8 (`create database ... encoding 'UTF8'`).
+
+### Support tickets
+
+**Ticket text is untrusted, and it may contain patient information.** A
+subject or a message is whatever someone typed at a clinic. Nothing in the
+platform treats it as an instruction, a parameter or an approval: opening or
+answering a ticket never creates, approves or changes an action, and actions
+still go only through `POST /actions` and the policy engine. The text is
+never written to the audit log or to a log file. The API returns it only in
+fields marked `"untrusted": true`. Whatever reads tickets, the AI operator
+included, must handle those fields as data. The rule, the model and what is
+not built are in [ADR 0008](docs/adr/0008-support-tickets.md).
+
+```sh
+# on the clinic computer (enrolled): open a ticket. With "-" the text is read
+# from standard input, subject on the first line, so that it does not show in
+# the process list. Prints "ticket #<number> opened".
+printf 'Label printer will not print\nIt stopped after lunch.\n' \
+  | go run ./agent/cmd/cyreva-agent ticket -subject - -details -
+
+T=http://127.0.0.1:8080/v1/clinics/$CLINIC_ID/tickets
+curl -H "authorization: Bearer $AI_TOKEN" "$T?status=open"            # list; filters below
+curl -H "authorization: Bearer $AI_TOKEN" $T/$TICKET                  # one ticket, its messages and links
+curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" -H 'content-type: application/json' $T \
+  -d '{"subject":"New starter needs a login","details":"Starts Monday.","category":"access"}'
+curl -X POST -H "authorization: Bearer $AI_TOKEN" -H 'content-type: application/json' $T/$TICKET/messages \
+  -d '{"body":"Done. Please try again."}'                             # "visibility":"internal" for a note
+curl -X PATCH -H "authorization: Bearer $AI_TOKEN" -H 'content-type: application/json' $T/$TICKET \
+  -d '{"status":"resolved"}'                                          # also priority, category, securityFlag
+curl -X PUT -H "authorization: Bearer $TECH_TOKEN" -H 'content-type: application/json' $T/$TICKET/assignee \
+  -d '{"assignedTo":"technician:tech-1"}'                             # tech-1: the principal id of a live technician token
+curl -X POST -H "authorization: Bearer $AI_TOKEN" -H 'content-type: application/json' $T/$TICKET/links \
+  -d "{\"actionRequestId\":\"$ACTION_ID\"}"
+```
+
+Rules:
+
+- A manager sees and writes only their own clinic's tickets and is never
+  sent an internal note. Technicians and the AI operator work in the clinics
+  of their provider. Only they may write internal notes and assign tickets.
+- Statuses: `open`, `waiting_on_staff`, `waiting_on_cyreva`, `resolved`,
+  `closed`. Changes follow one fixed table (ADR 0008); anything else is 409.
+  A closed ticket is reopened only by a new public message from the clinic.
+  A reply from the clinic also reopens a ticket that is resolved or waiting
+  on staff.
+- `firstResponseAt` is set by the first public reply from a technician or
+  the AI operator; `resolvedAt` when the ticket is resolved.
+- List filters: `status`, `category`, `priority`, `securityFlag`,
+  `assignedTo`, `deviceId`, `limit` (at most 100), `beforeNumber`. There is
+  no search over ticket text.
+- Limits: subject 200 characters on one line; a message 8000 bytes; a device
+  may open 5 tickets an hour (`platform_settings.agent_tickets_per_hour`);
+  four ticket writes in flight per clinic, then 429.
+- Text: a subject may not contain control characters (U+0000-001F,
+  U+007F-009F), the line and paragraph separators (U+2028, U+2029) or the
+  bidirectional embedding, override and isolate controls (U+202A-202E,
+  U+2066-2069), and must contain at least one character that shows. A
+  message refuses the same characters, except that tab and line feed (and
+  carriage return before a line feed) are allowed. The agent, the gateway,
+  the API and the database apply the same rule, tested from one list
+  (ADR 0008, "Text rules").
+- `assignedTo` is `technician:<id>` or `ai_operator:<id>` for a principal
+  with a live API token of the clinic's provider, or null. Anything else is
+  400.
+- The gateway's ticket route takes `nonce`, `subject` and `details` and
+  refuses any other, repeated or differently-cased member with 400.
+- Busy answers: every audited request of a clinic (check-ins, device
+  tickets, enrolments, action requests, approvals, kill switch, autonomy,
+  enrolment tokens, ticket writes) takes that clinic's audit lock first and
+  runs one at a time (ADR 0008, "Lock order"). One that cannot get a lock in
+  5 seconds is answered 503 with `Retry-After` (1 second from the API, 5
+  from the gateway) and has written nothing. The gateway lets at most two
+  check-ins and tickets of one clinic, and two enrolments, into the database
+  at a time, so one clinic's stuck lock does not take its whole connection
+  pool.
+- A ticket opened on a clinic computer is signed with the device key like a
+  check-in, linked to the device and to its assigned user, and recorded as
+  written by `staff`, `device:<id>`: the platform knows the computer, not
+  the person at it.
+
+Nobody is notified of a ticket or a reply yet, and nothing answers tickets:
+the AI operator is not built.
 
 ### Agent files
 

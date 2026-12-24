@@ -26,6 +26,18 @@ Status: accepted for the skeleton; items marked "before pilot" are open
 - A check-in hands over at most 50 commands, oldest first. While a clinic or
   global AI kill switch is on, AI-requested commands are cancelled, not held,
   and nothing queued before a switch-off is delivered after it.
+- The gateway bounds how long a request can wait on the database. A
+  check-in, a ticket and an enrolment each start by waiting for their
+  clinic's audit lock (ADR 0008, "Lock order"). The gateway's database
+  sessions wait at most 5 seconds for a lock, all store calls of one request
+  share a 15 second deadline, at most two check-ins and tickets of one
+  clinic and two enrolments are in the database at a time, and the pool has
+  at least 8 connections unless the connection string sets its size. A
+  request that runs into a bound is answered 503
+  with `Retry-After: 5` and has written nothing. The agent does not read
+  `Retry-After`: a failed check-in is tried again at the next interval, with
+  its acknowledgements and results kept in the inbox, and `cyreva-agent
+  ticket` reports the failure and has to be run again.
 - The agent keeps an inbox file next to the identity file
   (`<identity name>.inbox.json`): the command IDs it still has to acknowledge
   and the IDs it has already seen, the commands it has received and not yet
@@ -139,9 +151,10 @@ Windows or macOS machine. The Linux rules are loaded by a test with the real
 table left alone); no test on any platform sends traffic through the rules.
 - All authentication failures get the same response.
 - The gateway connects to Postgres as `cyreva_gateway`, a role with no table
-  access. It can only call `gateway_enrol`, `gateway_device` and
-  `gateway_checkin`, so a compromised gateway cannot read clinic data or
-  queue commands.
+  access. It can only call `gateway_enrol`, `gateway_device`,
+  `gateway_checkin` and `gateway_open_ticket` (ADR 0008), so a compromised
+  gateway cannot read clinic data or queue commands. It could open tickets
+  in the name of enrolled devices, up to each device's hourly limit.
 
 ## Before pilot
 

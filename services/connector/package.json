@@ -1,0 +1,19 @@
+{
+  "name": "@cyreva/connector",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "vitest run",
+    "start": "node --experimental-strip-types src/main.ts"
+  },
+  "dependencies": {
+    "@cyreva/m365": "workspace:*",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@cyreva/db": "workspace:*",
+    "@types/pg": "^8.11.0"
+  }
+}

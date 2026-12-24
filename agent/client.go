@@ -17,7 +17,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alagbefranc/cyreva-desk/internal/protocol"
 )
@@ -227,6 +229,48 @@ func (c *Client) CheckinWithResults(ctx context.Context, id *Identity, facts map
 	var resp protocol.CheckinResponse
 	err = c.signedPost(ctx, id, "/v1/checkin", body, &resp)
 	return resp.Commands, err
+}
+
+// OpenTicket sends one signed request that opens a support ticket for this
+// device and returns the ticket's number in the clinic. Subject and details
+// are sent as given; they are not logged here and must not be logged by the
+// caller. The limits are checked first so nothing oversized leaves the machine.
+func (c *Client) OpenTicket(ctx context.Context, id *Identity, subject, details string) (protocol.TicketResponse, error) {
+	var resp protocol.TicketResponse
+	if !id.Enrolled() {
+		return resp, errors.New("device is not enrolled")
+	}
+	if strings.TrimSpace(subject) == "" {
+		return resp, errors.New("a ticket needs a subject")
+	}
+	if utf8.RuneCountInString(subject) > protocol.MaxTicketSubjectChars {
+		return resp, fmt.Errorf("subject longer than %d characters", protocol.MaxTicketSubjectChars)
+	}
+	if len(details) > protocol.MaxTicketDetailsBytes {
+		return resp, fmt.Errorf("details longer than %d bytes", protocol.MaxTicketDetailsBytes)
+	}
+	// The gateway refuses these; saying so here keeps the text on the machine.
+	if !protocol.ValidTicketSubject(subject) {
+		return resp, errors.New("the subject must be one line of visible text without control characters")
+	}
+	if !protocol.ValidTicketDetails(details) {
+		return resp, errors.New("the details must be text without control characters other than tabs and line breaks")
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return resp, err
+	}
+	body, err := json.Marshal(protocol.TicketRequest{Nonce: hex.EncodeToString(nonce), Subject: subject, Details: details})
+	if err != nil {
+		return resp, err
+	}
+	if err := c.signedPost(ctx, id, "/v1/tickets", body, &resp); err != nil {
+		return resp, err
+	}
+	if resp.TicketID == "" {
+		return resp, errors.New("gateway returned no ticket")
+	}
+	return resp, nil
 }
 
 // directTransport never uses a proxy from the environment. Isolation keeps

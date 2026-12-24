@@ -1,6 +1,10 @@
+import { ConfigError, GraphClient, hasM365Config, loadM365Config } from "@cyreva/m365";
 import pg from "pg";
 import { buildApp } from "./app.ts";
 import { privilegedDbProblems } from "./dbrole.ts";
+import { requestLogOptions } from "./logging.ts";
+import type { M365Options } from "./m365.ts";
+import { ProxyConfigError, trustProxyFromEnv, trustProxyWarning } from "./proxy.ts";
 
 const url = process.env.DATABASE_URL;
 if (!url) {
@@ -16,13 +20,77 @@ const authPool = new pg.Pool({ ...poolOptions, max: 3 });
 const controlPool = new pg.Pool({ ...poolOptions, max: 2 });
 const pools = [pool, authPool, controlPool];
 
+/**
+ * The Microsoft 365 connection is optional. With no M365_ variable set the
+ * routes answer 503; a partial or wrong configuration stops the server.
+ *   M365_CLIENT_ID, and a certificate or secret (see @cyreva/m365)
+ *   M365_REDIRECT_URI   this API's public callback address, HTTPS
+ * Both steps of connecting (admin consent, then an administrator's sign-in)
+ * come back to that one address.
+ */
+// One request to Microsoft from a route handler, retries included.
+const M365_CALL_BUDGET_MS = 20_000;
+function m365FromEnv(): M365Options | undefined {
+  if (!hasM365Config(process.env)) return undefined;
+  try {
+    const config = loadM365Config(process.env);
+    const redirectUri = process.env.M365_REDIRECT_URI ?? "";
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(redirectUri);
+    } catch {
+      parsed = undefined;
+    }
+    const local = parsed?.protocol === "http:" && ["127.0.0.1", "localhost"].includes(parsed.hostname);
+    if (
+      !parsed ||
+      (parsed.protocol !== "https:" && !local) ||
+      parsed.pathname !== "/v1/integrations/microsoft365/callback" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      throw new ConfigError(
+        "M365_REDIRECT_URI must be this API's HTTPS address followed by /v1/integrations/microsoft365/callback",
+      );
+    }
+    const graph = new GraphClient({ clientId: config.clientId, credential: config.credential });
+    return {
+      clientId: config.clientId,
+      redirectUri,
+      verifyTenant: (tenantId) => graph.getOrganization(tenantId, { deadline: Date.now() + M365_CALL_BUDGET_MS }),
+      verifySignIn: (tenantId, proof) =>
+        graph.verifyAdministratorSignIn(tenantId, { ...proof, redirectUri }, { deadline: Date.now() + M365_CALL_BUDGET_MS }),
+    };
+  } catch (err) {
+    // ConfigError messages name variables and never contain their values.
+    console.error(err instanceof ConfigError ? err.message : "the Microsoft 365 configuration could not be read");
+    process.exit(1);
+  }
+}
+const m365 = m365FromEnv();
+
+// TRUST_PROXY says which reverse proxies may name the client's address (see proxy.ts).
+let trustProxy: ReturnType<typeof trustProxyFromEnv>;
+try {
+  trustProxy = trustProxyFromEnv(process.env);
+} catch (err) {
+  console.error(err instanceof ProxyConfigError ? err.message : "TRUST_PROXY could not be read");
+  process.exit(1);
+}
+
 // buildApp attaches 'error' listeners to the pools and to every client, so a
 // connection dropped by Postgres, idle or mid-request, does not kill the process.
 const app = buildApp(pool, {
   authPool,
   controlPool,
-  logger: { redact: ["req.headers.authorization"] },
+  // No query string is ever logged: the Microsoft 365 callback's carries a sign-in code and a state.
+  logger: requestLogOptions,
+  ...(m365 ? { m365 } : {}),
+  ...(trustProxy !== undefined ? { trustProxy } : {}),
 });
+
+const proxyWarning = trustProxyWarning(m365?.redirectUri, trustProxy);
+if (proxyWarning) app.log.warn(proxyWarning);
 
 // The API must log in as a role that cannot bypass row-level security.
 let problems: string[];

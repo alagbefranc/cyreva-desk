@@ -32,7 +32,33 @@ var (
 	ErrReplay        = errors.New("request already seen")
 	ErrTooOften      = errors.New("device is checking in too often")
 	ErrKeyInUse      = errors.New("public key already belongs to a device")
+	ErrTicketRate    = errors.New("device has opened too many tickets")
+	ErrTicketInvalid = errors.New("ticket subject or details not acceptable")
+	ErrNonceInvalid  = errors.New("nonce not acceptable")
+	// ErrBusy: the request could not be taken now: a lock wait or the
+	// request's deadline ran out, a deadlock that retrying did not clear, or
+	// too many requests of the same clinic are already waiting. Nothing was
+	// written.
+	ErrBusy = errors.New("busy, try again")
 )
+
+// DefaultTicketsPerHour is how many tickets one device may open in any hour
+// unless platform_settings says otherwise.
+const DefaultTicketsPerHour = 5
+
+// Ticket is what the gateway learns about a ticket it opened.
+type Ticket struct {
+	ID     string
+	Number int
+}
+
+// ValidTicketText reports whether a subject and details may be stored; see
+// protocol.ValidTicketSubject and protocol.ValidTicketDetails. The handler,
+// both stores and gateway_open_ticket apply the same rules. The text is
+// otherwise taken as given.
+func ValidTicketText(subject, details string) bool {
+	return protocol.ValidTicketSubject(subject) && protocol.ValidTicketDetails(details)
+}
 
 // CommandLease is how long a handed-over command may go unacknowledged
 // before it is handed over again.
@@ -58,7 +84,8 @@ type Store interface {
 	// expired); any other reuse of a key is ErrKeyInUse.
 	Enrol(ctx context.Context, token string, d Device) (string, error)
 	Device(ctx context.Context, id string) (Device, error)
-	// Checkin rejects a nonce it has seen before, records last-seen and the
+	// Checkin refuses a nonce that fails protocol.ValidNonce (ErrNonceInvalid,
+	// before anything else is looked at) and one it has seen before, records last-seen and the
 	// reported facts, marks acknowledged commands delivered, records
 	// results, and returns up to MaxCommandsPerCheckin commands, oldest
 	// first, that are queued or whose lease has run out.
@@ -71,6 +98,16 @@ type Store interface {
 	// device.isolate or device.release sets or clears the device's
 	// isolation flag.
 	Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string, results []protocol.CommandResult) ([]protocol.Command, error)
+	// OpenTicket opens a support ticket in the device's clinic, linked to the
+	// device and to its assigned user if it has one. Non-empty details become
+	// the ticket's first message. Subject and details are stored as given.
+	// Checks run in this order in every store: the nonce (ErrNonceInvalid),
+	// the text (ErrTicketInvalid), the device (ErrDeviceUnknown), replay
+	// (ErrReplay; the nonce shares the check-ins' replay window), then the
+	// hourly limit per device (ErrTicketRate). A refused request stores
+	// nothing and does not use up its nonce. Opening a ticket is not a
+	// check-in: it hands over no commands and does not move last-seen.
+	OpenTicket(ctx context.Context, deviceID, nonce, subject, details string) (Ticket, error)
 }
 
 // ValidResultStatus reports whether s is a status a device may report.
@@ -126,6 +163,8 @@ type MemoryStore struct {
 	Now func() time.Time
 	// MinCheckinInterval mirrors the database setting. Zero disables it.
 	MinCheckinInterval time.Duration
+	// TicketsPerHour mirrors platform_settings.agent_tickets_per_hour.
+	TicketsPerHour int
 
 	mu       sync.Mutex
 	tokens   map[string]*tokenRecord // keyed by token hash; raw tokens are never stored
@@ -134,17 +173,30 @@ type MemoryStore struct {
 	commands map[string][]*pendingCommand // per device; delivered ones are kept for their result
 	facts    map[string]map[string]json.RawMessage
 	isolated map[string]bool
+	tickets  map[string][]StoredTicket // per device
+	numbers  map[string]int            // last ticket number per clinic
+}
+
+// StoredTicket is a ticket as MemoryStore keeps it.
+type StoredTicket struct {
+	Ticket
+	Subject  string
+	Details  string
+	OpenedAt time.Time
 }
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		Now:      time.Now,
-		tokens:   map[string]*tokenRecord{},
-		devices:  map[string]Device{},
-		nonces:   map[string]time.Time{},
-		commands: map[string][]*pendingCommand{},
-		facts:    map[string]map[string]json.RawMessage{},
-		isolated: map[string]bool{},
+		Now:            time.Now,
+		TicketsPerHour: DefaultTicketsPerHour,
+		tickets:        map[string][]StoredTicket{},
+		numbers:        map[string]int{},
+		tokens:         map[string]*tokenRecord{},
+		devices:        map[string]Device{},
+		nonces:         map[string]time.Time{},
+		commands:       map[string][]*pendingCommand{},
+		facts:          map[string]map[string]json.RawMessage{},
+		isolated:       map[string]bool{},
 	}
 }
 
@@ -200,6 +252,9 @@ func (s *MemoryStore) Device(_ context.Context, id string) (Device, error) {
 }
 
 func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string, results []protocol.CommandResult) ([]protocol.Command, error) {
+	if !protocol.ValidNonce(nonce) {
+		return nil, ErrNonceInvalid
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.devices[deviceID]
@@ -210,17 +265,9 @@ func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts m
 	if !d.LastSeen.IsZero() && now.Sub(d.LastSeen) < s.MinCheckinInterval {
 		return nil, ErrTooOften
 	}
-	// Nonces only need to outlive the signature validity window.
-	for k, seen := range s.nonces {
-		if now.Sub(seen) > 3*protocol.MaxClockSkew {
-			delete(s.nonces, k)
-		}
-	}
-	key := deviceID + "/" + nonce
-	if _, dup := s.nonces[key]; dup {
+	if !s.freshNonce(deviceID, nonce, now) {
 		return nil, ErrReplay
 	}
-	s.nonces[key] = now
 	d.LastSeen = now
 	s.devices[deviceID] = d
 	if s.facts[deviceID] == nil {
@@ -283,6 +330,67 @@ func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts m
 		}
 	}
 	return out, nil
+}
+
+// freshNonce records the nonce and reports whether it was new. Check-ins and
+// tickets share one set per device, as in the database. The caller holds mu.
+func (s *MemoryStore) freshNonce(deviceID, nonce string, now time.Time) bool {
+	// Nonces only need to outlive the signature validity window.
+	for k, seen := range s.nonces {
+		if now.Sub(seen) > 3*protocol.MaxClockSkew {
+			delete(s.nonces, k)
+		}
+	}
+	key := deviceID + "/" + nonce
+	if _, dup := s.nonces[key]; dup {
+		return false
+	}
+	s.nonces[key] = now
+	return true
+}
+
+func (s *MemoryStore) OpenTicket(_ context.Context, deviceID, nonce, subject, details string) (Ticket, error) {
+	if !protocol.ValidNonce(nonce) {
+		return Ticket{}, ErrNonceInvalid
+	}
+	if !ValidTicketText(subject, details) {
+		return Ticket{}, ErrTicketInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.devices[deviceID]
+	if !ok {
+		return Ticket{}, ErrDeviceUnknown
+	}
+	now := s.Now()
+	// As in the database, a refused request does not use up its nonce.
+	if seen, dup := s.nonces[deviceID+"/"+nonce]; dup && now.Sub(seen) <= 3*protocol.MaxClockSkew {
+		return Ticket{}, ErrReplay
+	}
+	recent := 0
+	for _, t := range s.tickets[deviceID] {
+		if now.Sub(t.OpenedAt) < time.Hour {
+			recent++
+		}
+	}
+	if recent >= s.TicketsPerHour {
+		return Ticket{}, ErrTicketRate
+	}
+	s.freshNonce(deviceID, nonce, now)
+	s.numbers[d.ClinicID]++
+	t := StoredTicket{
+		Ticket:  Ticket{ID: randomID("tkt_"), Number: s.numbers[d.ClinicID]},
+		Subject: subject, Details: details, OpenedAt: now,
+	}
+	s.tickets[deviceID] = append(s.tickets[deviceID], t)
+	return t.Ticket, nil
+}
+
+// Tickets returns the tickets a device has opened, oldest first.
+func (s *MemoryStore) Tickets(deviceID string) []StoredTicket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]StoredTicket(nil), s.tickets[deviceID]...)
 }
 
 // QueueCommand adds a command for a device to collect at its next check-in.

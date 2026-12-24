@@ -57,6 +57,13 @@ func (f *pgFixture) queue(t *testing.T, device, action, requestedBy string) stri
 
 func setupPG(t *testing.T) *pgFixture {
 	t.Helper()
+	return setupPGWith(t, 0, gateway.PGOptions{}, gateway.Limits{})
+}
+
+// setupPGWith is setupPG with a pool of poolConns connections (0: the
+// default) and the given timeouts and limits.
+func setupPGWith(t *testing.T, poolConns int, pgOpts gateway.PGOptions, limits gateway.Limits) *pgFixture {
+	t.Helper()
 	adminURL := os.Getenv("TEST_DATABASE_URL")
 	if adminURL == "" {
 		if os.Getenv("CI") != "" {
@@ -107,11 +114,17 @@ func setupPG(t *testing.T) *pgFixture {
 		t.Fatal(err)
 	}
 
-	store, err := gateway.NewPGStore(ctx, u.String())
+	storeURL := *u
+	if poolConns > 0 {
+		q := storeURL.Query()
+		q.Set("pool_max_conns", fmt.Sprint(poolConns))
+		storeURL.RawQuery = q.Encode()
+	}
+	store, err := gateway.NewPGStoreWith(ctx, storeURL.String(), pgOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(gateway.NewServer(store).Handler())
+	srv := httptest.NewServer(gateway.NewServerWith(store, limits).Handler())
 	t.Cleanup(func() {
 		srv.Close()
 		store.Close()

@@ -18,6 +18,8 @@ import {
 } from "@cyreva/policy-engine";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type pg from "pg";
+import { registerM365Routes, type M365Options } from "./m365.ts";
+import { registerTicketRoutes } from "./tickets.ts";
 
 export interface Principal {
   kind: Requester;
@@ -55,6 +57,19 @@ function sameParams(a: Record<string, string>, b: Record<string, string>): boole
 /** In-flight action and approve requests allowed per clinic in this process. */
 const DEFAULT_MAX_IN_FLIGHT_PER_CLINIC = 4;
 const KILL_SWITCH_ATTEMPTS = 5;
+/** How often an audited transaction is run when Postgres ends it as a deadlock victim. */
+const DEADLOCK_ATTEMPTS = 3;
+/** Sent with every 503: the database was busy, and a second is long enough to try again. */
+const BUSY_RETRY_AFTER_SECONDS = 1;
+
+/**
+ * The two advisory locks of a clinic. The audit lock (key 0) is the one the
+ * audit_log trigger takes; every audited transaction takes it itself, before
+ * any row. The decision lock (key 1) is taken before it by the routes that
+ * decide or read an action request.
+ */
+const AUDIT_LOCK = "select pg_advisory_xact_lock(hashtextextended($1, 0))";
+const DECISION_LOCK = "select pg_advisory_xact_lock(hashtextextended($1, 1))";
 
 export interface AppOptions {
   /** Separate pool for token lookups, so busy clinics cannot starve sign-in. */
@@ -63,6 +78,19 @@ export interface AppOptions {
   controlPool?: pg.Pool;
   maxInFlightPerClinic?: number;
   logger?: boolean | object;
+  /** Microsoft 365 app registration. Without it the connection routes answer 503. */
+  m365?: M365Options;
+  /**
+   * The reverse proxies whose X-Forwarded-For is believed: a hop count or a
+   * list of addresses and CIDR ranges (TRUST_PROXY, see proxy.ts). Without
+   * it the client address is the TCP peer.
+   */
+  trustProxy?: number | string[];
+}
+
+/** A hop count becomes the function proxy-addr would build for it: the nearest n senders are proxies. */
+function trustFn(trust: number | string[]): string[] | ((address: string, hop: number) => boolean) {
+  return typeof trust === "number" ? (_address, hop) => hop < trust : trust;
 }
 
 function httpError(statusCode: number, message: string, extra: object = {}): Error {
@@ -91,6 +119,9 @@ function isBusyError(err: { code?: string; message: string }): boolean {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** A short pause of uneven length, so two transactions that collided do not meet again at once. */
+const jitter = (attempt: number) => sleep(attempt * (20 + Math.floor(Math.random() * 60)));
 
 interface ClinicRow {
   id: string;
@@ -145,14 +176,15 @@ async function resolveTarget(
 }
 
 /**
- * Takes the per-clinic decision lock, then reads everything the engine needs.
- * The clinic row is read FOR SHARE and held to the end of the transaction:
- * a kill-switch or autonomy change that is open but not committed makes the
- * decision wait and then see the new value, and a change that arrives during
- * the decision waits until the decision has committed.
+ * Reads everything the engine needs. The caller holds the clinic's decision
+ * lock and audit lock (see `audited`), so no other decision, autonomy change
+ * or kill switch step of the clinic is open. The clinic row is read FOR SHARE
+ * and held to the end of the transaction for the one writer that takes
+ * neither lock, the first step of turning the kill switch on: if that step
+ * is open the decision waits and then sees the switch on, and if it arrives
+ * during the decision it waits until the decision has committed.
  */
 async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<PolicyContext> {
-  await c.query("select pg_advisory_xact_lock(hashtextextended($1, 1))", [clinic.id]);
   const clinicKill = (
     await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from clinics where id = $1 for share", [
       clinic.id,
@@ -212,11 +244,10 @@ async function queueCommand(
 
 /**
  * Cancels the clinic's AI-requested commands not yet confirmed delivered.
- * Takes the audit lock first, the order a device check-in uses once it holds
- * that lock, so the two rarely wait on each other.
+ * The caller holds the clinic's audit lock, as a device check-in does when
+ * it locks command rows.
  */
 async function cancelAiCommands(c: pg.ClientBase, clinicId: string): Promise<{ id: string; was: string }[]> {
-  await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [clinicId]);
   const r = await c.query<{ id: string; was: string; action_request_id: string }>(
     `with pending as (
        select c.id, c.status as was, c.action_request_id from commands c
@@ -264,6 +295,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
   const app = Fastify({
     bodyLimit: 64 * 1024,
     logger: opts.logger ?? false,
+    ...(opts.trustProxy !== undefined ? { trustProxy: trustFn(opts.trustProxy) } : {}),
     // Reject unexpected fields instead of dropping them, and never coerce
     // types: {"on": null} must not be read as "off".
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
@@ -289,7 +321,16 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
     // Database busy or gone: pool exhausted, lock wait, deadlock, timeout, lost connection.
     if (status === 500 && isBusyError(err)) status = 503;
     if (err.retryAfter) void reply.header("retry-after", String(err.retryAfter));
-    if (status >= 500) req.log.error({ err }, "request failed");
+    else if (status === 503) void reply.header("retry-after", String(BUSY_RETRY_AFTER_SECONDS));
+    if (status >= 500) {
+      // A database error can quote the row it failed on. On a ticket route
+      // that row holds ticket text, so only the error's code is logged.
+      if ((req.routeOptions?.config as { ticketText?: boolean } | undefined)?.ticketText) {
+        req.log.error({ code: err.code, errorName: err.name }, "request failed");
+      } else {
+        req.log.error({ err }, "request failed");
+      }
+    }
     if (status === 503) return void reply.status(503).send({ error: "busy, try again" });
     // Never send internal error text to the caller.
     void reply.status(status).send({ error: status >= 500 ? "internal error" : err.message });
@@ -375,28 +416,90 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
 
   // One clinic's stuck lock must not take every handler connection: beyond a
   // few in-flight decisions for a clinic, further ones are turned away.
-  const inFlight = new Map<string, number>();
-  async function limited<T>(req: FastifyRequest, fn: () => Promise<T>): Promise<T> {
-    const key = (req.params as { clinicId: string }).clinicId.toLowerCase();
-    const n = inFlight.get(key) ?? 0;
-    if (n >= maxInFlight) {
-      throw httpError(429, "too many requests in progress for this clinic", { retryAfter: 1 });
-    }
-    inFlight.set(key, n + 1);
-    try {
-      return await fn();
-    } finally {
-      const left = inFlight.get(key)! - 1;
-      if (left > 0) inFlight.set(key, left);
-      else inFlight.delete(key);
+  function limiter() {
+    const inFlight = new Map<string, number>();
+    return async function limited<T>(req: FastifyRequest, fn: () => Promise<T>): Promise<T> {
+      const key = (req.params as { clinicId: string }).clinicId.toLowerCase();
+      const n = inFlight.get(key) ?? 0;
+      if (n >= maxInFlight) {
+        throw httpError(429, "too many requests in progress for this clinic", { retryAfter: 1 });
+      }
+      inFlight.set(key, n + 1);
+      try {
+        return await fn();
+      } finally {
+        const left = inFlight.get(key)! - 1;
+        if (left > 0) inFlight.set(key, left);
+        else inFlight.delete(key);
+      }
+    };
+  }
+  const limited = limiter();
+  // Ticket writes are counted on their own, so a pile-up of them can never
+  // turn away an action request or an approval for the same clinic.
+  const limitedTickets = limiter();
+
+  /**
+   * inClinic for a transaction that writes an audit entry. One lock order
+   * for all of them, the same the gateway's functions use (ADR 0008):
+   *
+   *   1. the clinic's decision lock, only where an action request is decided
+   *      or read (POST actions, an approval, a ticket link);
+   *   2. the clinic's audit lock;
+   *   3. rows: the clinic, then devices, users, action requests, commands,
+   *      tickets and whatever their foreign keys lock.
+   *
+   * inClinic's own read of the clinic takes no lock. The audit_log trigger
+   * takes the audit lock again when the entry is written; by then it is held.
+   * Taking it only there, after rows, is what used to deadlock: one
+   * transaction held the clinic row and wanted the audit lock, another held
+   * the audit lock and wanted the clinic row.
+   */
+  function locked(
+    req: FastifyRequest,
+    fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>,
+    opts: { decisionLock?: boolean; from?: pg.Pool } = {},
+  ): Promise<Reply> {
+    return inClinic(
+      req,
+      async (c, clinic) => {
+        if (opts.decisionLock) await c.query(DECISION_LOCK, [clinic.id]);
+        await c.query(AUDIT_LOCK, [clinic.id]);
+        return fn(c, clinic);
+      },
+      opts.from,
+    );
+  }
+
+  /**
+   * `locked`, run again if Postgres ends it as a deadlock victim. The lock
+   * order should make that unreachable for the product's own transactions;
+   * a session outside it (an administrator's, a migration) can still close a
+   * cycle. The whole transaction was rolled back, so running it again is
+   * safe. The pause is short and uneven. Only the error code is logged: on a
+   * ticket route the error text can quote ticket text.
+   */
+  async function audited(
+    req: FastifyRequest,
+    fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>,
+    opts: { decisionLock?: boolean; from?: pg.Pool } = {},
+  ): Promise<Reply> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await locked(req, fn, opts);
+      } catch (err) {
+        if (attempt >= DEADLOCK_ATTEMPTS || (err as { code?: string }).code !== "40P01") throw err;
+        req.log.warn({ code: "40P01", attempt }, "transaction was a deadlock victim, running it again");
+        await jitter(attempt);
+      }
     }
   }
 
-  /** inClinic for the routes that take the decision lock, under the per-clinic cap. */
+  /** `audited` for the routes that decide, under the decision lock and the per-clinic cap. */
   const decide = (req: FastifyRequest, fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>) =>
-    limited(req, () => inClinic(req, fn));
+    limited(req, () => audited(req, fn, { decisionLock: true }));
 
-  /** Runs a transaction again if it lost a deadlock or timed out waiting for a lock. */
+  /** Runs a kill switch step again if it lost a deadlock or timed out waiting for a lock. */
   async function retryOnLock<T>(fn: () => Promise<T>): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
@@ -404,7 +507,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       } catch (err) {
         if (attempt >= KILL_SWITCH_ATTEMPTS || !isLockError(err)) throw err;
         app.log.warn({ err, attempt }, "kill switch step hit a lock error, retrying");
-        await sleep(50 * attempt);
+        await sleep(50 * attempt + Math.floor(Math.random() * 50));
       }
     }
   }
@@ -444,7 +547,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
         throw httpError(400, "targetId and params must be plain text without control characters");
       }
       const out = await decide(req, async (c, clinic) => {
-        // policyContext takes the per-clinic lock, so two concurrent requests
+        // decide holds the clinic's decision lock, so two concurrent requests
         // cannot both slip under a blast-radius limit.
         const ctx = await policyContext(c, clinic);
 
@@ -657,7 +760,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
   app.post("/v1/clinics/:clinicId/enrolment-tokens", async (req, reply) => {
     requireKind(req, "technician", "manager");
     const p = req.principal;
-    const out = await inClinic(req, async (c, clinic) => {
+    const out = await audited(req, async (c, clinic) => {
       const token = newToken("enr_");
       const expiresAt = new Date(Date.now() + ENROLMENT_TOKEN_TTL_MS);
       await c.query(
@@ -695,15 +798,15 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
         // Turning off can fail and be retried safely, so it is one transaction.
         // It sweeps again in case the sweep that followed "on" never finished.
         const out = await retryOnLock(() =>
-          inClinic(
+          locked(
             req,
             async (c, clinic) => {
-              // Audit lock before the clinic row: the order a device
-              // check-in uses, so the two cannot deadlock.
-              await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [clinic.id]);
+              // Under the audit lock, like every audited transaction. The row
+              // lock is the one the update below takes anyway; it does not
+              // wait for the key-share locks of other clinics' inserts.
               const was = (
                 await c.query<{ ai_kill_switch: boolean }>(
-                  "select ai_kill_switch from clinics where id = $1 for update",
+                  "select ai_kill_switch from clinics where id = $1 for no key update",
                   [clinic.id],
                 )
               ).rows[0]!.ai_kill_switch;
@@ -712,14 +815,17 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
               await audit(c, clinic.id, actorOf(p), "clinic.ai_kill_switch", detail(cancelled));
               return { status: 200, body: { on, cancelledCommands: cancelled.length } };
             },
-            controlPool,
+            { from: controlPool },
           ),
         );
         return reply.status(out.status).send(out.body);
       }
       // Step 1: the switch itself, committed alone. It takes only the clinic
       // row, so it waits for at most the one decision in progress and cannot
-      // be rolled back by anything the cancel step runs into.
+      // be rolled back by anything the cancel step runs into. It writes no
+      // audit entry and takes no audit lock: a transaction that takes one
+      // lock and then commits cannot be part of a deadlock, and it must not
+      // queue behind the clinic's audited work.
       await retryOnLock(() =>
         inClinic(
           req,
@@ -733,11 +839,12 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       // Step 2: withdraw AI commands not yet confirmed delivered, and audit.
       // Every AI decision that saw the switch off has committed by now.
       const out = await retryOnLock(() =>
-        inClinic(
+        locked(
           req,
           async (c, clinic) => {
-            // Blocks a concurrent "off" until this step is done; if one got in
-            // first it has already swept, and newer AI commands are legitimate.
+            // Under the audit lock, so no "off" and no decision is open. If an
+            // "off" got in first it has already swept, and newer AI commands
+            // are legitimate.
             const still = (
               await c.query<{ ai_kill_switch: boolean }>(
                 "select ai_kill_switch from clinics where id = $1 for share",
@@ -751,7 +858,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
             });
             return { status: 200, body: { on, cancelledCommands: cancelled.length } };
           },
-          controlPool,
+          { from: controlPool },
         ),
       );
       return reply.status(out.status).send(out.body);
@@ -779,9 +886,10 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
         throw httpError(400, "tier 3 actions always need manager approval");
       }
       const p = req.principal;
-      const out = await inClinic(req, async (c, clinic) => {
-        // Conflicts with the FOR SHARE a decision holds, so no decision reads
-        // the autonomy list while this change is open.
+      const out = await audited(req, async (c, clinic) => {
+        // The audit lock, which a decision holds from its start, keeps every
+        // decision out while this change is open. The row lock is kept as a
+        // second bar: it conflicts with the FOR SHARE a decision holds.
         await c.query("select 1 from clinics where id = $1 for no key update", [clinic.id]);
         if (granted) {
           await c.query(
@@ -801,6 +909,9 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       return reply.status(out.status).send(out.body);
     },
   );
+
+  registerM365Routes(app, { pool, m365: opts.m365, inClinic, requireKind, checkout, audit });
+  registerTicketRoutes(app, { inClinic, audited, limited: limitedTickets, requireKind, audit, httpError });
 
   return app;
 }

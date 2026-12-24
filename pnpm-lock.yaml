@@ -28,6 +28,8 @@ importers:
         specifier: ^8.11.0
         version: 8.23.1
 
+  packages/m365: {}
+
   packages/policy-engine: {}
 
   services/api:
@@ -35,6 +37,9 @@ importers:
       '@cyreva/db':
         specifier: workspace:*
         version: link:../../packages/db
+      '@cyreva/m365':
+        specifier: workspace:*
+        version: link:../../packages/m365
       '@cyreva/policy-engine':
         specifier: workspace:*
         version: link:../../packages/policy-engine
@@ -45,6 +50,22 @@ importers:
         specifier: ^8.13.0
         version: 8.23.1
     devDependencies:
+      '@types/pg':
+        specifier: ^8.11.0
+        version: 8.23.1
+
+  services/connector:
+    dependencies:
+      '@cyreva/m365':
+        specifier: workspace:*
+        version: link:../../packages/m365
+      pg:
+        specifier: ^8.13.0
+        version: 8.23.1
+    devDependencies:
+      '@cyreva/db':
+        specifier: workspace:*
+        version: link:../../packages/db
       '@types/pg':
         specifier: ^8.11.0
         version: 8.23.1

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -81,6 +82,137 @@ type Command struct {
 
 type CheckinResponse struct {
 	Commands []Command `json:"commands"`
+}
+
+// Limits on a ticket opened from a device. The subject is counted in
+// characters, the details in bytes.
+const (
+	MaxTicketSubjectChars = 200
+	MaxTicketDetailsBytes = 8000
+)
+
+// TicketRequest opens a support ticket from the device. It is signed like a
+// check-in. Subject and Details are free text typed by whoever is at the
+// computer: they may contain patient information, are stored as given, and
+// are never to be logged.
+type TicketRequest struct {
+	// Nonce makes the request unique so a captured one cannot be replayed.
+	Nonce   string `json:"nonce"`
+	Subject string `json:"subject"`
+	Details string `json:"details,omitempty"`
+}
+
+type TicketResponse struct {
+	TicketID string `json:"ticket_id"`
+	// Number is the ticket's number within the clinic, for people to quote.
+	Number int `json:"number"`
+}
+
+// MaxNonceLen is the longest nonce the gateway takes.
+const MaxNonceLen = 64
+
+// ValidNonce reports whether s may be used as a request nonce: 1 to
+// MaxNonceLen characters from A-Z, a-z, 0-9, "_" and "-". The agent sends 32
+// hexadecimal digits. The gateway's handlers, both of its stores and the
+// database functions apply this one rule, on check-ins and on tickets.
+func ValidNonce(s string) bool {
+	if len(s) < 1 || len(s) > MaxNonceLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+type runeRange struct{ lo, hi rune }
+
+func inRanges(r rune, ranges []runeRange) bool {
+	for _, x := range ranges {
+		if r >= x.lo && r <= x.hi {
+			return true
+		}
+	}
+	return false
+}
+
+// Characters no ticket text may contain: the C0 and C1 control characters
+// (Unicode category Cc), the line and paragraph separators (Zl, Zp) and the
+// bidirectional embedding, override and isolate controls. They can move a
+// reader's cursor, start a terminal control sequence, break a one-line field
+// or reorder what is displayed. Details may still hold a tab, a line feed,
+// and a carriage return directly before a line feed.
+//
+// The same ranges are written out in ticket_subject_ok and ticket_body_ok
+// (migration 0008) and in services/api/src/tickets.ts; the vectors in
+// services/gateway/testdata/ticket_text_vectors.json hold the three together.
+var ticketForbidden = []runeRange{
+	{0x0000, 0x001f}, {0x007f, 0x009f}, {0x2028, 0x2029}, {0x202a, 0x202e}, {0x2066, 0x2069},
+}
+
+// Characters that show nothing: spaces, controls, zero-width and formatting
+// characters, fillers, variation selectors and tags. A subject needs at least
+// one character outside this list. It is a fixed list, not a Unicode
+// property, so that Go, JavaScript and Postgres agree whatever Unicode
+// version each was built with.
+var ticketInvisible = []runeRange{
+	{0x0000, 0x0020}, {0x007f, 0x00a0}, {0x00ad, 0x00ad}, {0x034f, 0x034f}, {0x061c, 0x061c},
+	{0x115f, 0x1160}, {0x1680, 0x1680}, {0x17b4, 0x17b5}, {0x180b, 0x180f}, {0x2000, 0x200f},
+	{0x2028, 0x202f}, {0x205f, 0x206f}, {0x2800, 0x2800}, {0x3000, 0x3000}, {0x3164, 0x3164},
+	{0xfe00, 0xfe0f}, {0xfeff, 0xfeff}, {0xffa0, 0xffa0}, {0xfff9, 0xfffb}, {0x1bca0, 0x1bca3},
+	{0x1d173, 0x1d17a}, {0xe0000, 0xe0fff},
+}
+
+// ValidTicketSubject reports whether s may be a ticket's subject: valid
+// UTF-8, 1 to MaxTicketSubjectChars characters, none of the forbidden
+// characters (so it is one line), and at least one character that shows.
+func ValidTicketSubject(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	n, visible := 0, false
+	for _, r := range s {
+		n++
+		if inRanges(r, ticketForbidden) {
+			return false
+		}
+		if !inRanges(r, ticketInvisible) {
+			visible = true
+		}
+	}
+	return visible && n <= MaxTicketSubjectChars
+}
+
+// ValidTicketBody reports whether s may be a message body: valid UTF-8, 1 to
+// MaxTicketDetailsBytes bytes, and none of the forbidden characters except
+// tab, line feed, and carriage return directly before a line feed.
+func ValidTicketBody(s string) bool {
+	if len(s) < 1 || len(s) > MaxTicketDetailsBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for i, r := range s {
+		switch {
+		case r == '\t' || r == '\n':
+		case r == '\r':
+			if i+1 >= len(s) || s[i+1] != '\n' {
+				return false
+			}
+		case inRanges(r, ticketForbidden):
+			return false
+		}
+	}
+	return true
+}
+
+// ValidTicketDetails is ValidTicketBody for the optional details of a ticket
+// request: empty means "no first message".
+func ValidTicketDetails(s string) bool {
+	return s == "" || ValidTicketBody(s)
 }
 
 // signingInput binds the signature to the device, method, path, time and
