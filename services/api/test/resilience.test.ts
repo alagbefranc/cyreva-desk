@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 /**
  * Tests that need real pools or the real server process: lost connections,
  * pool isolation between clinics, and the start-up check on the login role.
@@ -10,6 +11,9 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.ts";
 import { privilegedDbProblems } from "../src/dbrole.ts";
+
+// Password for the throwaway login roles, for servers that require one.
+const LOGIN_PASSWORD = `t${randomBytes(16).toString("hex")}`;
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL;
 if (!ADMIN_URL) throw new Error("TEST_DATABASE_URL is required (a superuser connection)");
@@ -36,7 +40,7 @@ const DECISION_LOCK = "select pg_advisory_xact_lock(hashtextextended($1, 1))";
 function urlAs(user: string): string {
   const u = new URL(dbUrl);
   u.username = user;
-  u.password = "";
+  u.password = LOGIN_PASSWORD;
   return u.toString();
 }
 
@@ -334,10 +338,10 @@ describe("pool isolation", () => {
 
 describe("database login role", () => {
   beforeAll(async () => {
-    await admin.query(`create role ${loginRole} login noinherit`);
+    await admin.query(`create role ${loginRole} login noinherit password '${LOGIN_PASSWORD}'`);
     await admin.query(`grant cyreva_app to ${loginRole} with inherit false, set true`);
-    await admin.query(`create role ${bypassRole} login noinherit bypassrls`);
-    await admin.query(`create role ${ownerRole} login noinherit`);
+    await admin.query(`create role ${bypassRole} login noinherit bypassrls password '${LOGIN_PASSWORD}'`);
+    await admin.query(`create role ${ownerRole} login noinherit password '${LOGIN_PASSWORD}'`);
   });
 
   async function problemsAs(user: string): Promise<string[]> {
