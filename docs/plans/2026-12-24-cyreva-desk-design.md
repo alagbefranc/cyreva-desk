@@ -11,7 +11,7 @@ IT and security functions it cannot staff itself:
 1. **Device management**: inventory, enrolment, patching, encryption, remote lock and wipe.
 2. **User lifecycle and access**: onboarding, offboarding, MFA and access reviews.
 3. **Threat detection and response**: endpoint alerts, vulnerabilities, incident workflow.
-4. **Compliance reporting**: HIPAA, PHIPA and PIPEDA control mapping with evidence.
+4. **Compliance reporting**: HIPAA, Manitoba PHIA and PIPEDA control mapping with evidence.
 5. **End-user IT support**: ticketing, self-service portal, knowledge base.
 
 Decisions already made:
@@ -21,7 +21,10 @@ Decisions already made:
 | Primary customer | Small clinics and practices (roughly 5 to 100 staff, little or no IT) |
 | Scope | All five modules above |
 | Device approach | Own endpoint agent **and** integrations, both from the start |
-| Regulation | United States (HIPAA) and Canada (PHIPA, PIPEDA) from day one |
+| Regulation | United States (HIPAA) and Canada from day one; in Canada, Manitoba (PHIA) first |
+| Operating model | Managed service: Cyreva technicians answer tickets and alerts |
+| Coverage | 24 hours a day, every day |
+| Competitive moat | The defence system (section 5.3) |
 
 ### The main risk in these decisions
 
@@ -146,28 +149,106 @@ clinic's existing one.
 - MFA coverage, stale accounts, shared accounts and admin-role reports.
 - Quarterly access reviews the manager completes in a few clicks.
 
-### 5.3 Threat detection and response
+### 5.3 Defence system (the moat)
 
-We do not attempt to build an antivirus or full EDR engine. Detection has
-three layers:
+Individual security features can be copied. The moat comes from four
+things a general security vendor cannot easily assemble: the helpdesk and
+the security desk being one team with one data set, a network that gets
+stronger with every clinic, healthcare-specific content, and response that
+understands patient care must continue.
 
-1. **Ingest** alerts from Microsoft Defender for Business (the EDR most
-   small clinics already license through Microsoft 365 Business Premium).
-2. **Agent detections** from osquery telemetry using a curated rule set
-   (Sigma-style): new admin accounts, disabled protections, suspicious
-   persistence, ransomware precursors, unapproved remote-access tools.
-3. **Vulnerability matching** of the software inventory against CVE and
-   CISA Known Exploited Vulnerabilities feeds.
+We still do not build an antivirus engine. Microsoft Defender for Business
+supplies commodity malware protection and its alerts are ingested. Our
+engineering goes into the layers below.
 
-Response: alert triage queue, severity scoring, one-click isolate, guided
-playbooks (phishing, ransomware, lost device, compromised account), and an
-incident record that captures the timeline needed for breach notification.
+**A. Fused helpdesk and security desk.** Because Cyreva answers every
+ticket, each ticket is a security sensor. "My computer is slow", "I got a
+strange email" and "I can't open my files" are correlated with device,
+identity and alert data in one graph. Three slow-computer tickets at one
+clinic in an hour is an incident, not three tickets. Staff get a one-click
+"report phish" button, and the desk verifies caller identity before any
+password or MFA reset, which closes the helpdesk social-engineering route
+attackers now favour.
+
+**B. Deception built for clinics.** The agent plants decoys that no real
+user ever touches: canary files in document folders, fake patient-record
+exports, decoy EHR and admin credentials, decoy network shares. Any touch
+is a near-certain attack signal with almost no false alarms. Ransomware
+encrypting a canary triggers isolation in seconds, before real files are
+reached.
+
+**C. Care-safe automatic containment.** Generic isolation cuts a machine
+off completely, which a clinic cannot accept mid-appointment. Our isolation
+blocks everything except an approved clinical allow-list (the EHR, the
+booking system, Cyreva itself), so the front desk keeps working while the
+threat is contained. Each clinic pre-approves what may be contained
+automatically, so response at 3 a.m. needs no phone call.
+
+**D. Collective defence network.** An attack technique seen at one clinic
+becomes a detection and a retroactive hunt across every clinic within
+minutes: the phishing sender, the malicious file, the attacker's
+infrastructure, the behaviour pattern. Protection improves with each clinic
+that joins, which is the part competitors cannot buy.
+
+**E. Identity and email attack detection.** Most small-clinic breaches
+start with a stolen Microsoft 365 or Google account, not malware. We watch
+for stolen session tokens, impossible travel, malicious inbox rules,
+rogue app consents, MFA fatigue and new forwarding addresses, and respond
+by revoking sessions and locking the account automatically.
+
+**F. Clinic rhythm baselining.** Clinics are unusually regular: fixed
+hours, fixed staff, a handful of applications. The system learns each
+clinic's rhythm by role and flags what breaks it, such as a reception
+workstation running administrative tools at midnight.
+
+**G. Patient-record snooping detection.** Ingest EHR audit logs and flag
+inappropriate access: staff opening records of family, neighbours,
+colleagues or public figures, or bulk lookups. Manitoba's PHIA regulation
+requires trustees to keep and audit a record of user activity, and almost
+no small clinic actually does it. This is both a defence feature and a
+compliance one.
+
+**H. AI analyst with a human in command.** An AI model investigates every
+alert first: gathers context, reconstructs the timeline, proposes a verdict
+and a response, and writes the plain-language summary for the clinic
+manager. A Cyreva analyst approves anything beyond the pre-approved
+automatic actions. This is what makes 24-hour coverage affordable for a
+small team.
+
+**I. Proven recovery.** Monitored, tamper-proof backups with scheduled
+restore drills, and a measured "time back to seeing patients" for each
+clinic.
+
+Supporting layers: agent detection rules over osquery telemetry,
+vulnerability matching against CVE and CISA Known Exploited Vulnerabilities
+feeds, passive discovery of medical and IoT devices on the clinic network,
+and guided playbooks (phishing, ransomware, lost device, compromised
+account) with an incident record that captures the timeline needed for
+breach notification.
+
+Priority if effort is short: A, B, C and E first. They are the cheapest to
+build relative to the protection they give, and A and D are the hardest
+for anyone else to copy.
+
+#### 24-hour operations
+
+- Alerts and urgent tickets are handled around the clock; routine tickets
+  are answered around the clock and resolved in business hours unless urgent.
+- One staffed seat for 24 hours every day needs about five to six people.
+  At launch the practical model is staffed days and evenings, with
+  overnight covered by automatic containment (C), the AI analyst (H) and an
+  on-call analyst paged for anything severe. Move to a fully staffed night
+  shift, or a partner, as clinic count grows.
+- Published response targets: critical alert acknowledged in 15 minutes,
+  contained in 30.
 
 ### 5.4 Compliance reporting
 
 - A control library mapped to HIPAA Security Rule safeguards
-  (45 CFR 164.308, 164.310, 164.312), PHIPA (sections 12 and 13) and
-  PIPEDA (Principle 7, safeguards). One technical check can satisfy
+  (45 CFR 164.308, 164.310, 164.312), Manitoba's PHIA and its Personal
+  Health Information Regulation (written security policy, staff training
+  and confidentiality pledges, record of user activity and its audit,
+  periodic safeguard audits) and PIPEDA (Principle 7, safeguards). One technical check can satisfy
   controls in several frameworks.
 - Automated evidence from the other modules; manual attestation with file
   upload for controls software cannot observe (policies, training, physical).
@@ -175,11 +256,12 @@ incident record that captures the timeline needed for breach notification.
   practices have never done properly.
 - Breach workflow with both regimes' rules: risk-of-harm assessment,
   notification deadlines, regulator and individual notice templates
-  (HHS OCR in the US; the Information and Privacy Commissioner in Ontario).
+  (HHS OCR in the US; the Manitoba Ombudsman, with notice to individuals
+  where there is a real risk of significant harm).
 - Exportable auditor and cyber-insurance report for any date range.
 
-Frameworks are data, not code, so more provinces and states can be added
-without a release. Control wording needs review by healthcare privacy
+Frameworks are data, not code, so Ontario (PHIPA), Alberta (HIA) and other provinces
+and states can be added without a release. Control wording needs review by healthcare privacy
 counsel in each country before it is sold as compliance support.
 
 ### 5.5 End-user IT support
@@ -192,7 +274,7 @@ counsel in each country before it is sold as compliance support.
   forms start the automations in 5.1 and 5.2.
 - Tickets link to the device, user, alert or incident they concern.
 - Remote assistance: launch a session through an integrated tool at first
-  (section 12, open question 3).
+  (section 12, open question 2).
 
 ## 6. Endpoint agent
 
@@ -225,8 +307,8 @@ security review of the agent and gateway.
   confirmation and, for wipe, a second approver.
 - Ticket PHI handling: warning at intake, pattern-based redaction of health
   card numbers and SSNs, restricted attachment access, configurable retention.
-- Business Associate Agreement (US) and agent or service-provider agreement
-  under PHIPA (Canada) offered to every clinic; matching agreements signed
+- Business Associate Agreement (US) and information manager agreement
+  under PHIA (Manitoba) offered to every clinic; matching agreements signed
   with each of our own subprocessors.
 - Programme targets: SOC 2 Type I at general availability, Type II within
   the following year; annual penetration test; public vulnerability
@@ -287,10 +369,15 @@ test suite passes in CI.
 - Microsoft 365 connection: users, devices, MFA status, Defender alerts.
 - Agent inventory and posture on Windows and macOS.
 - Device and user lists, clinic security score, "fix next" list.
-- Ticketing: email and portal intake, queues, SLAs, tray "Get help".
+- Ticketing: email and portal intake, queues, SLAs, tray "Get help",
+  "report phish", caller identity verification.
+- First defence layers: canary files with automatic care-safe isolation
+  (Windows), identity and email attack detection with session revocation.
+- On-call paging and the alert queue for the Cyreva desk.
 
 Exit test: three pilot clinics run daily support through the product and
-see every device and account in one place.
+see every device and account in one place; a simulated ransomware run
+on a test device is isolated before it reaches real files.
 
 ### Release 2: Manage and automate (about 10 weeks)
 
@@ -300,27 +387,31 @@ see every device and account in one place.
 - Onboarding and offboarding automations driven from the service catalogue.
 - Google Workspace connection.
 - Knowledge base.
+- Ticket and alert correlation; AI analyst for first-pass investigation.
+- Collective defence: shared indicators and cross-clinic hunts.
 
 Exit test: a pilot clinic onboards and offboards a staff member end to end
 without a technician touching an admin centre.
 
 ### Release 3: Defend and prove (about 10 weeks)
 
-- Agent detection rules, vulnerability matching, alert triage queue.
+- Full decoy set, clinic rhythm baselining, vulnerability matching.
+- EHR audit-log ingestion and snooping detection.
+- Backup monitoring and restore drills.
 - Incident records and response playbooks.
-- Control libraries for HIPAA, PHIPA and PIPEDA with automated evidence.
+- Control libraries for HIPAA, PHIA and PIPEDA with automated evidence.
 - Risk assessment wizard, breach workflow, auditor report export.
 - Access reviews.
 
 Exit test: a pilot clinic produces an auditor-ready report, and a simulated
-ransomware precursor on a test device is detected, isolated and recorded as
-an incident.
+account takeover and a simulated record-snooping case are each detected and
+recorded as incidents.
 
 ### Before general availability
 
 Independent penetration test and agent security review, SOC 2 Type I,
 privacy counsel sign-off on control libraries in both countries, BAA and
-PHIPA agreement templates, status page and on-call rota.
+PHIA agreement templates, status page and on-call rota.
 
 ## 10. First steps in this repository
 
@@ -339,26 +430,23 @@ PHIPA agreement templates, status page and on-call rota.
 |---|---|
 | Scope too wide for the team | Four releases; each one sellable; cut within a release rather than slip it |
 | Agent compromise harms every clinic at once | Allow-listed actions, signed updates in rings, HSM-held keys, external review, kill switch |
-| Building detection that is worse than free alternatives | Ingest Defender first; own rules cover posture and healthcare-specific gaps only |
+| Building detection that is worse than free alternatives | Defender covers commodity malware; our effort goes to the layers in 5.3 that it lacks |
+| Automatic containment disrupts patient care | Care-safe allow-list, per-clinic pre-approval, one-click release, every action reviewed next morning |
+| 24-hour coverage is unaffordable early | Automation-first nights with on-call escalation; staff the night shift as revenue allows |
+| Shared threat data leaks one clinic's information to another | Only indicators and patterns are shared, never clinic or patient data |
 | Compliance claims create legal exposure | Product "supports" compliance and never "certifies" it; counsel reviews control text |
 | Clinics lack Microsoft 365 Business Premium | Agent provides a baseline without it; licence guidance during onboarding |
 | Integration API changes and throttling | All vendor calls isolated in integration workers behind the normalised model |
 | PHI enters tickets | Redaction, retention limits, restricted access, staff guidance at intake |
-| Small clinics will not self-serve | Provider tier lets Cyreva or a partner technician run it for them |
 
 ## 12. Open questions
 
-1. **Who answers the tickets and alerts?** A clinic with no IT staff cannot
-   operate a helpdesk or triage alerts itself. Is Cyreva selling software
-   only, or a managed service with its own technicians? The plan assumes a
-   managed service run through the provider tier. This is the decision with
-   the largest effect on pricing, staffing and the roadmap.
-2. **After-hours security monitoring.** Run it in house, partner with a
-   managed detection provider, or offer business-hours only at launch?
-3. **Remote assistance.** Integrate an existing tool, or build it into the
+1. **EHR systems to support first** for snooping detection. Which EHRs do
+   the target Manitoba clinics use, and do they expose audit logs?
+2. **Remote assistance.** Integrate an existing tool, or build it into the
    agent later? Building it enlarges the agent's attack surface considerably.
-4. **Canadian scope.** Ontario (PHIPA) first, or also Alberta (HIA) and
-   British Columbia at launch?
-5. **Pricing unit.** Per device, per staff member, or per clinic?
-6. **Hosting provider** and whether a managed Postgres platform is acceptable
+3. **Pricing unit.** Per device, per staff member, or per clinic?
+4. **Hosting provider** and whether a managed Postgres platform is acceptable
    under the required agreements.
+5. **AI analyst data handling.** Which model provider, under what agreement,
+   and in which region, given that alert context can include personal data.
