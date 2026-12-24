@@ -1,6 +1,7 @@
 // Command cyreva-agent enrols this device on first run, then checks in on an
-// interval, reporting inventory each time. It does not execute commands yet;
-// it logs and acknowledges what it receives.
+// interval, reporting inventory each time. Commands on its allow-list are
+// simulated (observe mode, the default) or carried out (-enforce), and the
+// result of each is reported at the following check-in.
 package main
 
 import (
@@ -11,6 +12,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
 	"time"
 
 	"github.com/alagbefranc/cyreva-desk/agent"
@@ -22,7 +24,18 @@ func main() {
 	identityPath := flag.String("identity", "cyreva-identity.json", "path to the device identity file")
 	interval := flag.Duration("interval", time.Minute, "check-in interval")
 	once := flag.Bool("once", false, "check in once and exit")
+	enforce := flag.Bool("enforce", false, "carry out commands; without it the agent only reports what it would do (observe mode)")
 	flag.Parse()
+
+	executor, err := agent.NewExecutor(runtime.GOOS, *gatewayURL, *enforce)
+	if err != nil {
+		log.Fatalf("-gateway: %v", err)
+	}
+	if *enforce {
+		log.Print("*** ENFORCE MODE: commands from the gateway WILL be carried out on this machine ***")
+	} else {
+		log.Print("*** OBSERVE MODE: commands are reported as simulated and NOTHING is changed; start with -enforce to carry them out ***")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -55,44 +68,49 @@ func main() {
 		log.Printf("enrolled as %s", id.DeviceID)
 	}
 
-	// The inbox survives restarts, so a -once run acknowledges what the
-	// previous run received and does not treat a re-sent command as new.
+	// The inbox survives restarts, so a -once run reports the results of
+	// what the previous run received and does not run a re-sent command again.
 	inboxPath := agent.InboxPath(*identityPath)
 	inbox, err := agent.LoadInbox(inboxPath, id.DeviceID)
+	if errors.Is(err, agent.ErrInboxUnreadable) {
+		// The file may be intact; replacing it would forget which commands
+		// have already run.
+		log.Fatalf("%v; not starting, so that no command can run twice", err)
+	}
 	if err != nil {
 		log.Printf("inbox file unusable, starting with an empty one: %v", err)
 		if err = inbox.Save(inboxPath); err != nil {
 			log.Printf("could not replace inbox file: %v", err)
 		}
 	}
+	loop := &agent.Loop{
+		Client: client, Identity: id, Inbox: inbox, InboxPath: inboxPath,
+		Executor: executor, Facts: agent.Collect, Logf: log.Printf,
+	}
+	// A command a previous run started and did not finish is reported as
+	// failed and never run again.
+	loop.Recover()
 	for {
-		acks := inbox.Acks()
-		cmds, err := client.Checkin(ctx, id, agent.Collect(ctx), acks)
-		if err != nil {
-			log.Printf("check-in failed: %v", err)
-		} else {
-			fresh := inbox.Receive(acks, cmds)
-			// Save before reporting the commands, so one recorded as seen
-			// is never reported as new again.
-			if err = inbox.Save(inboxPath); err != nil {
-				log.Printf("could not save inbox (acknowledgements may repeat): %v", err)
-			}
-			log.Printf("checked in; %d acknowledged, %d new command(s), %d acknowledgement(s) waiting",
-				len(acks), len(fresh), inbox.PendingAcks())
-			for _, c := range fresh {
-				log.Printf("command %s: %s (not executed: executor not built yet)", c.ID, c.Action)
-			}
-		}
+		err := loop.Cycle(ctx)
 		if *once {
 			if err != nil {
 				os.Exit(1)
 			}
 			return
 		}
+		wait := *interval
+		// Report fresh results soon: a restart may be less than a minute away.
+		if inbox.PendingResults() > 0 && wait > resultReportDelay {
+			wait = resultReportDelay
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(*interval):
+		case <-time.After(wait):
 		}
 	}
 }
+
+// resultReportDelay is how soon the agent checks in again when it has
+// results to report. It stays above the gateway's minimum check-in interval.
+const resultReportDelay = 10 * time.Second

@@ -133,7 +133,7 @@ func (s *PGStore) Device(ctx context.Context, id string) (Device, error) {
 	return d, nil
 }
 
-func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error) {
+func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string, results []protocol.CommandResult) ([]protocol.Command, error) {
 	if !uuidPattern.MatchString(deviceID) {
 		return nil, ErrDeviceUnknown
 	}
@@ -152,9 +152,17 @@ func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map
 			return nil, errors.New("acknowledged command ID is not a UUID")
 		}
 	}
+	// The function ignores entries it cannot use, so they are passed as given.
+	if results == nil {
+		results = []protocol.CommandResult{}
+	}
+	resultsJSON, err := json.Marshal(results)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx,
-		"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb, $4::uuid[])",
-		deviceID, nonce, string(factsJSON), acks)
+		"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb, $4::uuid[], $5::jsonb)",
+		deviceID, nonce, string(factsJSON), acks, string(resultsJSON))
 	if err != nil {
 		return nil, mapCheckinError(err)
 	}

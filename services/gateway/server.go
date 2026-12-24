@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/alagbefranc/cyreva-desk/internal/protocol"
@@ -28,6 +29,19 @@ const (
 var factKey = regexp.MustCompile(`^[a-z0-9_.]{1,64}$`)
 
 var allowedPlatforms = map[string]bool{"windows": true, "macos": true, "linux": true}
+
+// plainDetail keeps printable ASCII and replaces everything else with a
+// space, including bidi and line-separator characters. The detail is shown
+// to people and stored as JSON, which cannot hold a NUL; a device must not be
+// stuck re-sending a result because its error text contained one.
+func plainDetail(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e {
+			return ' '
+		}
+		return r
+	}, s)
+}
 
 type Server struct {
 	store Store
@@ -160,7 +174,20 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cmds, err := s.store.Checkin(r.Context(), dev.ID, req.Nonce, req.Facts, req.Acks)
+	if len(req.Results) > protocol.MaxResultsPerCheckin {
+		fail(w, http.StatusBadRequest, "too many results")
+		return
+	}
+	for i := range req.Results {
+		res := &req.Results[i]
+		if !uuidPattern.MatchString(res.ID) || !ValidResultStatus(res.Status) ||
+			len(res.Detail) > protocol.MaxResultDetailBytes {
+			fail(w, http.StatusBadRequest, "invalid result")
+			return
+		}
+		res.Detail = plainDetail(res.Detail)
+	}
+	cmds, err := s.store.Checkin(r.Context(), dev.ID, req.Nonce, req.Facts, req.Acks, req.Results)
 	if errors.Is(err, ErrTooOften) {
 		w.Header().Set("Retry-After", "10")
 		fail(w, http.StatusTooManyRequests, "checking in too often")

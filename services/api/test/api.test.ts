@@ -726,6 +726,117 @@ describe("blast-radius limits", () => {
   });
 });
 
+describe("command results", () => {
+  /** One device check-in, as the gateway makes it; returns the IDs handed over. */
+  async function checkin(device: string, results: object[] = []): Promise<string[]> {
+    // Tests check in back to back; the gateway's rate limit is not under test here.
+    await pool.query("update devices set last_seen_at = null where id = $1", [device]);
+    const r = await q<{ id: string }>(
+      "select id from gateway_checkin($1, gen_random_uuid()::text, '{}'::jsonb, '{}'::uuid[], $2::jsonb)",
+      [device, JSON.stringify(results)],
+    );
+    return r.map((x) => x.id);
+  }
+  const listed = async (token: string, clinicId: string, actionId: string) => {
+    const r = await call(token, "GET", `/v1/clinics/${clinicId}/actions`);
+    expect(r.statusCode).toBe(200);
+    return (r.json().actions as Record<string, unknown>[]).find((a) => a.id === actionId);
+  };
+  const device = async (token: string, clinicId: string, deviceId: string) => {
+    const r = await call(token, "GET", `/v1/clinics/${clinicId}/devices`);
+    expect(r.statusCode).toBe(200);
+    return (r.json().devices as Record<string, unknown>[]).find((d) => d.id === deviceId);
+  };
+
+  it("lists each action with its command's state and result, and the device as isolated", async () => {
+    const c = await newClinic("Results");
+    const dev = await newDevice(c, "pc-result");
+    const isolate = (await act(t.tech, c, "device.isolate", dev)).json().id as string;
+    const NONE = { resultStatus: null, resultDetail: null, resultAt: null };
+
+    expect(await listed(t.tech, c, isolate)).toMatchObject({ status: "dispatched", commandStatus: "queued", ...NONE });
+    expect(await device(t.tech, c, dev)).toMatchObject({ isolated: false });
+    const [cmd] = await checkin(dev);
+    expect(await listed(t.tech, c, isolate)).toMatchObject({ status: "dispatched", commandStatus: "sent", ...NONE });
+
+    await checkin(dev, [{ id: cmd, status: "succeeded", detail: "network cut, care systems kept" }]);
+    const done = await listed(t.tech, c, isolate);
+    expect(done).toMatchObject({
+      status: "completed",
+      commandStatus: "delivered",
+      resultStatus: "succeeded",
+      resultDetail: "network cut, care systems kept",
+    });
+    expect(Number.isNaN(Date.parse(done!.resultAt as string))).toBe(false);
+    expect(await device(t.tech, c, dev)).toMatchObject({ isolated: true });
+
+    // A failed release: the action is shown as failed and the device stays isolated.
+    const release = (await act(t.tech, c, "device.release", dev)).json().id as string;
+    const [cmd2] = await checkin(dev);
+    await checkin(dev, [{ id: cmd2, status: "failed", detail: "firewall service not running" }]);
+    expect(await listed(t.tech, c, release)).toMatchObject({
+      status: "failed",
+      commandStatus: "delivered",
+      resultStatus: "failed",
+      resultDetail: "firewall service not running",
+    });
+    expect(await device(t.tech, c, dev)).toMatchObject({ isolated: true });
+    // The first action's row is unchanged by the second command.
+    expect(await listed(t.tech, c, isolate)).toMatchObject({ status: "completed", resultStatus: "succeeded" });
+  });
+
+  it("shows no command for an action that was not run, and a simulated result as still dispatched", async () => {
+    const c = await newClinic("Results 2");
+    const dev = await newDevice(c, "pc-observe");
+    const shadow = (await act(t.ai, c, "device.restart", dev)).json();
+    expect(shadow.status).toBe("not_run");
+    expect(await listed(t.tech, c, shadow.id)).toMatchObject({
+      status: "not_run",
+      commandStatus: null,
+      resultStatus: null,
+      resultDetail: null,
+      resultAt: null,
+    });
+    const run = (await act(t.tech, c, "device.restart", dev)).json().id as string;
+    const [cmd] = await checkin(dev);
+    await checkin(dev, [{ id: cmd, status: "simulated", detail: "observe mode" }]);
+    expect(await listed(t.tech, c, run)).toMatchObject({
+      status: "dispatched",
+      commandStatus: "delivered",
+      resultStatus: "simulated",
+      resultDetail: "observe mode",
+    });
+  });
+
+  it("shows a clinic only its own results", async () => {
+    const dev = await newDevice(clinic.a, "pc-own-result");
+    const action = (await act(t.tech, clinic.a, "device.restart", dev)).json().id as string;
+    const [cmd] = await checkin(dev);
+    await checkin(dev, [{ id: cmd, status: "refused", detail: "not on the allow-list" }]);
+    expect(await listed(t.mgrA, clinic.a, action)).toMatchObject({ status: "failed", resultStatus: "refused" });
+    expect(await listed(t.mgrB, clinic.b, action)).toBeUndefined();
+    expect((await call(t.mgrB, "GET", `/v1/clinics/${clinic.a}/actions`)).statusCode).toBe(404);
+  });
+
+  it("an AI action the device has finished still counts towards the blast-radius limit", async () => {
+    const c = await newClinic("Finished");
+    await grant(c, "device.restart");
+    for (let i = 1; i <= 5; i++) {
+      const dev = await newDevice(c, `pc-f${i}`);
+      expect((await act(t.ai, c, "device.restart", dev)).json().outcome).toBe("execute");
+      const [cmd] = await checkin(dev);
+      await checkin(dev, [{ id: cmd, status: i % 2 ? "succeeded" : "failed" }]);
+    }
+    const statuses = await q<{ status: string }>(
+      "select distinct status from action_requests where clinic_id = $1 order by 1",
+      [c],
+    );
+    expect(statuses.map((r) => r.status)).toEqual(["completed", "failed"]);
+    const sixth = await act(t.ai, c, "device.restart", await newDevice(c, "pc-f6"));
+    expect(sixth.json()).toMatchObject({ outcome: "pause_and_escalate", status: "not_run" });
+  });
+});
+
 describe("enrolment tokens", () => {
   it("are returned once and stored hashed", async () => {
     const r = await call(t.mgrA, "POST", `/v1/clinics/${clinic.a}/enrolment-tokens`);

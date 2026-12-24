@@ -166,10 +166,12 @@ async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<Polic
     [clinic.id],
   );
   // A request cancelled by the kill switch was still decided, and its command
-  // may have reached the device, so it keeps counting towards the limit.
+  // may have reached the device, so it keeps counting towards the limit. So
+  // does one whose device has since reported a result ('completed', 'failed').
   const recent = await c.query<{ action: string; target_id: string; created_at: Date }>(
     `select action, target_id, created_at from action_requests
-     where clinic_id = $1 and requested_by = 'ai_operator' and status in ('dispatched', 'cancelled')
+     where clinic_id = $1 and requested_by = 'ai_operator'
+       and status in ('dispatched', 'cancelled', 'completed', 'failed')
        and created_at >= $2`,
     [clinic.id, new Date(now.getTime() - DEFAULT_LIMITS.windowMs)],
   );
@@ -611,10 +613,19 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
 
   app.get("/v1/clinics/:clinicId/actions", async (req, reply) => {
     const out = await inClinic(req, async (c, clinic) => {
+      // The command columns are null for a request that queued no command,
+      // and the result columns until the device has reported one.
       const r = await c.query(
-        `select id, action, target_id, params, requested_by, requester_id, outcome, status, reason,
-                confirm_by, created_at
-         from action_requests where clinic_id = $1 order by created_at desc limit 100`,
+        `select ar.id, ar.action, ar.target_id, ar.params, ar.requested_by, ar.requester_id, ar.outcome,
+                ar.status, ar.reason, ar.confirm_by, ar.created_at,
+                cmd.status as "commandStatus", cmd.result_status as "resultStatus",
+                cmd.result_detail as "resultDetail", cmd.result_at as "resultAt"
+         from action_requests ar
+         left join lateral (
+           select c.status, c.result_status, c.result_detail, c.result_at from commands c
+           where c.action_request_id = ar.id and c.clinic_id = ar.clinic_id
+           order by c.created_at, c.id limit 1) cmd on true
+         where ar.clinic_id = $1 order by ar.created_at desc limit 100`,
         [clinic.id],
       );
       return { status: 200, body: { actions: r.rows } };
@@ -687,6 +698,9 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
           inClinic(
             req,
             async (c, clinic) => {
+              // Audit lock before the clinic row: the order a device
+              // check-in uses, so the two cannot deadlock.
+              await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [clinic.id]);
               const was = (
                 await c.query<{ ai_kill_switch: boolean }>(
                   "select ai_kill_switch from clinics where id = $1 for update",

@@ -24,7 +24,7 @@ import (
 // the gateway against it through the restricted cyreva_gateway role.
 type pgFixture struct {
 	admin  *pgx.Conn // superuser connection to the test database
-	client *agent.Client
+	client *testClient
 	clinic string
 	url    string
 	dbURL  string // superuser URL of the test database
@@ -119,7 +119,7 @@ func setupPG(t *testing.T) *pgFixture {
 		root.Exec(ctx, "drop database if exists "+name)
 		root.Close(ctx)
 	})
-	return &pgFixture{admin: admin, client: agent.NewClient(srv.URL), clinic: clinic, url: srv.URL, dbURL: u.String()}
+	return &pgFixture{admin: admin, client: newTestClient(srv.URL), clinic: clinic, url: srv.URL, dbURL: u.String()}
 }
 
 func (f *pgFixture) issueToken(t *testing.T, token string, ttl string) {

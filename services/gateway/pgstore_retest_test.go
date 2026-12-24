@@ -421,7 +421,7 @@ func (f *pgFixture) enrolAndCheckinThrough(t *testing.T, dbURL, token string) *g
 	t.Cleanup(store.Close)
 	srv := httptest.NewServer(gateway.NewServer(store).Handler())
 	t.Cleanup(srv.Close)
-	client := agent.NewClient(srv.URL)
+	client := newTestClient(srv.URL)
 	f.issueToken(t, token, "1 hour")
 	id, err := enrolWith(t, client, token, "pc", "windows")
 	if err != nil {
@@ -482,7 +482,7 @@ func TestPGGatewayLoginRoles(t *testing.T) {
 		for _, q := range []string{
 			"select count(*) from devices",
 			"select gateway_device(gen_random_uuid())",
-			"select * from gateway_checkin(gen_random_uuid(), 'n', '{}', '{}')",
+			"select * from gateway_checkin(gen_random_uuid(), 'n', '{}', '{}', '[]')",
 		} {
 			if _, err := conn.Exec(ctx, q); err == nil || !strings.Contains(err.Error(), "permission denied") {
 				t.Errorf("login role itself could run %q: %v", q, err)

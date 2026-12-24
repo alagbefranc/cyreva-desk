@@ -28,19 +28,115 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   and nothing queued before a switch-off is delivered after it.
 - The agent keeps an inbox file next to the identity file
   (`<identity name>.inbox.json`): the command IDs it still has to acknowledge
-  and the IDs it has already seen. It is written atomically with mode 0600
-  after every successful check-in and loaded on start, so acknowledgement and
-  de-duplication survive a restart and work for an agent run with `-once`. It
-  is tied to the device ID. A corrupt or foreign inbox file is logged and
-  replaced, never fatal; the cost is that unacknowledged commands are handed
-  over again after the lease and reported as new once more.
+  and the IDs it has already seen, the commands it has received and not yet
+  run, the commands it has started, and the results the gateway has not
+  accepted yet. It is written atomically with mode 0600 and loaded on start,
+  so all of this survives a restart and works for an agent run with `-once`.
+  It is tied to the device ID. A corrupt or foreign inbox file is logged and
+  replaced, never fatal; the cost is that the record of what was already run
+  is lost, so commands without a result are handed over again after the
+  lease and taken as new.
 - The inbox is bounded: 8192 seen IDs and 4096 pending acknowledgements,
-  oldest dropped first. A dropped pending ID is handed over again by the
-  gateway; a dropped seen ID would make a much later re-send look new.
+  oldest dropped first; 2 MiB of queued commands; 1024 waiting results. A
+  dropped pending ID is handed over again by the gateway; a dropped seen ID
+  would make a much later re-send look new, except while the command is
+  queued, started or has a result waiting. A new command that does not fit
+  in the queue is not recorded at all, so the gateway hands it over again.
+  No command is started while 1024 results are waiting. A command larger
+  than 4 KiB is not stored; it is refused.
 - The agent sends at most 256 acknowledgements per check-in (the gateway's
   limit) and carries the rest forward. It reads responses up to 16 MiB and
   reports a larger one as an error instead of parsing a truncated body.
 - Commands are typed and allow-listed. There is no remote shell.
+
+### Carrying out commands
+
+- The agent's allow-list is closed and separate from the platform's
+  catalogue: `device.restart`, `device.lock`, `device.isolate`,
+  `device.release`. Any other action, including `device.wipe` and
+  `device.patch`, gets the result `refused`, "not supported by this agent
+  version". The platform may approve a wipe; this agent version still will
+  not do it.
+- Each action is a pure function from validated parameters to a list of
+  programs with arguments, per platform (`agent/actions.go`). The arguments
+  are passed as an argument vector through an injectable runner with a
+  timeout of 30 seconds per program. Nothing goes through a shell and no
+  command carries code. Program output is discarded.
+- Parameters are checked before anything else. Restart, lock and release
+  take none. Isolate takes only `allow`: at most 32 comma-separated host
+  names, IPv4/IPv6 addresses or networks, no wider than /8 (IPv4) or /32
+  (IPv6). Anything else makes the whole command `refused`. Command IDs are
+  limited to letters, digits and `-_.:`; others are ignored.
+- Two modes. Observe is the default: the agent decides and reports
+  `simulated`, runs nothing and resolves nothing. Enforce (`-enforce`) runs
+  the programs. The mode is logged at start. Observe exists so a clinic can
+  see what the platform would do to its machines before allowing it.
+- `device.restart` is delayed by 60 seconds so the result can be reported
+  first; the agent checks in again 10 seconds after producing a result.
+- `device.lock` on Windows calls `LockWorkStation`, which only locks the
+  caller's session. A service runs in session 0, so this does not lock the
+  user's session; the result detail says so. macOS has no supported command
+  for it from a system service, so lock is refused there.
+- `device.isolate` blocks inbound and outbound traffic except loopback, DHCP,
+  DNS, the gateway's address (from the agent's own `-gateway` URL, never from
+  the command) and the `allow` entries. Host names are resolved by the agent
+  when the isolation is applied; the rules contain addresses only, at most
+  64. A name that does not resolve fails the command before anything
+  changes: isolating a clinic machine without its EHR is worse than not
+  isolating it for one more check-in.
+  - Linux: one nftables table, `inet cyreva_isolation`, with input, forward
+    and output chains that drop by default, written in one transaction that
+    replaces the table. A drop there cannot be undone by another table.
+    Output has no "established" rule, so connections opened before the
+    isolation to hosts that are not allowed stop.
+  - Windows: block rules that share the name `CyrevaIsolation`. A block rule
+    beats every allow rule in Windows Firewall, so the rules list the
+    complement of the allowed addresses, for TCP, UDP and ICMP, with the
+    DNS and DHCP ports left out. The default policy and other rules are not
+    touched. netsh cannot assign a rule group, hence the shared name.
+  - macOS: rules loaded from standard input into the pf anchor
+    `com.apple/cyreva_isolation`, every rule `quick`, then `pfctl -E`.
+- `device.release` removes exactly those objects by their fixed names: the
+  table, the rules with that name, the anchor's rules. It keeps no state, so
+  it works after an agent restart or reinstall, and it succeeds when nothing
+  is there. On Windows it then checks that no rule with the name is left.
+  The names must not change in a later version without handling the old ones.
+- Applying isolation twice gives the same rules as applying it once. A failed
+  isolation never runs the release steps, because that would remove an
+  isolation already in place: Linux and macOS load the new rules in one
+  transaction, and Windows adds them under a staging name and swaps names
+  only when all exist. Every rule set keeps the gateway reachable, so a
+  partly applied isolation can still be cleared with `device.release`. On
+  macOS existing connections are cut by flushing pf's state table.
+- The agent never uses an HTTP proxy from the environment: under isolation
+  only the gateway's own address is reachable.
+- A command is acknowledged only after the inbox file holding it is saved.
+  If the save fails the command is set aside and the gateway sends it again.
+  If the inbox file exists but cannot be read, the agent does not start.
+- Migration 0006 and the gateway that sends results must be deployed
+  together: the older four-argument check-in function is removed.
+- At most once. A command is saved in the queue when it is received, saved
+  as started before its first program runs, and saved with its result
+  afterwards. If the start cannot be saved the command is not run. A started
+  command with no result at start-up is reported as `failed`, "interrupted
+  before completion", and is not run again: the agent cannot know whether
+  it took effect, and a second restart or a second isolation with other
+  parameters is worse than a report that a person has to follow up.
+- A result is kept until the gateway accepts a check-in that carried it, at
+  most 64 per check-in. A result takes the place of the acknowledgement for
+  its command. Its detail is a fixed sentence, at most with a count, a step
+  number, a program name or a validated host name in it, limited to plain
+  characters and 512 bytes; it never contains program output or a parameter
+  that failed validation.
+
+Not built: `device.wipe`, `device.patch`, the Windows user-session lock
+helper, server-signed commands.
+
+Not verified: the Windows (`netsh`) and macOS (`pfctl`) firewall commands
+have unit tests for the generated arguments and have not been run on a real
+Windows or macOS machine. The Linux rules are loaded by a test with the real
+`nft` in a network namespace (isolate, isolate again, release, and another
+table left alone); no test on any platform sends traffic through the rules.
 - All authentication failures get the same response.
 - The gateway connects to Postgres as `cyreva_gateway`, a role with no table
   access. It can only call `gateway_enrol`, `gateway_device` and
@@ -48,6 +144,15 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   queue commands.
 
 ## Before pilot
+
+- While isolated, re-resolve the gateway's address and re-apply the rules,
+  and add a dead-man rule (release after a set time without contact) plus a
+  documented local release. Today the gateway's name is resolved once when
+  isolation is applied; if its address then changes, the device cannot be
+  released remotely.
+- Run isolation and release in enforce mode on real Windows and macOS
+  machines, with traffic tests. The netsh and pf commands have only been
+  checked as generated text.
 
 - Terminate TLS with certificate pinning in front of the gateway; add mutual
   TLS on top of request signing.
@@ -57,10 +162,22 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   no effect there and the agent sets no ACL, so any user who can read the
   install directory can copy the device key. The default identity path is
   relative to the working directory, which makes this easy to get wrong.
-- Before the agent executes anything: record a command as seen and act on it
-  as one step (today the inbox is saved before the command is reported, so a
-  crash in between loses the report, not the record), and decide how long
-  seen IDs must be kept relative to how long the gateway may re-send.
+- Run the firewall commands on real Windows and macOS machines, and test on
+  all three platforms that an isolated device reaches the gateway and its
+  allow-list and nothing else.
+- Windows isolation: block IP protocols other than TCP, UDP and ICMP; check
+  that Windows Firewall is on; decide whether to use the filtering platform
+  instead of netsh rules.
+- macOS isolation: do not depend on the stock `/etc/pf.conf` evaluating
+  `com.apple/*` anchors; on release, turn pf off again if isolation turned
+  it on.
+- Restrict DNS during isolation to the configured resolvers.
+- Re-resolve allow-list host names while a device is isolated.
+- Call system programs by absolute path, not through `PATH`.
+- Build the Windows user-session helper for lock.
+- Decide how long seen IDs must be kept relative to how long the gateway may
+  re-send, and keep the record of run commands somewhere a corrupt inbox
+  file does not erase.
 - Store the audit chain's latest sequence and hash outside the database, to
   detect removal of the newest entries.
 - Sign commands server-side so a compromised gateway cannot issue them.

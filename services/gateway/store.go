@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alagbefranc/cyreva-desk/internal/protocol"
 )
@@ -57,10 +59,40 @@ type Store interface {
 	Enrol(ctx context.Context, token string, d Device) (string, error)
 	Device(ctx context.Context, id string) (Device, error)
 	// Checkin rejects a nonce it has seen before, records last-seen and the
-	// reported facts, marks acknowledged commands delivered, and returns up
-	// to MaxCommandsPerCheckin commands, oldest first, that are queued or
-	// whose lease has run out.
-	Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error)
+	// reported facts, marks acknowledged commands delivered, records
+	// results, and returns up to MaxCommandsPerCheckin commands, oldest
+	// first, that are queued or whose lease has run out.
+	//
+	// A result is recorded only for a command of this device that has been
+	// handed over and has no result yet; any other is ignored without error.
+	// The first result for a command is final. A result also acknowledges
+	// the command. At most protocol.MaxResultsPerCheckin results are read,
+	// and a detail is cut to protocol.MaxResultDetailBytes. A succeeded
+	// device.isolate or device.release sets or clears the device's
+	// isolation flag.
+	Checkin(ctx context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string, results []protocol.CommandResult) ([]protocol.Command, error)
+}
+
+// ValidResultStatus reports whether s is a status a device may report.
+func ValidResultStatus(s string) bool {
+	switch s {
+	case protocol.ResultSucceeded, protocol.ResultFailed, protocol.ResultRefused, protocol.ResultSimulated:
+		return true
+	}
+	return false
+}
+
+// clipDetail cuts s to protocol.MaxResultDetailBytes without splitting a
+// character, as gateway_checkin does.
+func clipDetail(s string) string {
+	if len(s) <= protocol.MaxResultDetailBytes {
+		return s
+	}
+	n := protocol.MaxResultDetailBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func hashToken(token string) []byte {
@@ -84,8 +116,10 @@ type tokenRecord struct {
 }
 
 type pendingCommand struct {
-	cmd    protocol.Command
-	sentAt time.Time // zero until first handed over
+	cmd       protocol.Command
+	sentAt    time.Time // zero until first handed over
+	delivered bool      // acknowledged, or a result was reported
+	result    *protocol.CommandResult
 }
 
 type MemoryStore struct {
@@ -97,8 +131,9 @@ type MemoryStore struct {
 	tokens   map[string]*tokenRecord // keyed by token hash; raw tokens are never stored
 	devices  map[string]Device
 	nonces   map[string]time.Time
-	commands map[string][]*pendingCommand
+	commands map[string][]*pendingCommand // per device; delivered ones are kept for their result
 	facts    map[string]map[string]json.RawMessage
+	isolated map[string]bool
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -109,6 +144,7 @@ func NewMemoryStore() *MemoryStore {
 		nonces:   map[string]time.Time{},
 		commands: map[string][]*pendingCommand{},
 		facts:    map[string]map[string]json.RawMessage{},
+		isolated: map[string]bool{},
 	}
 }
 
@@ -163,7 +199,7 @@ func (s *MemoryStore) Device(_ context.Context, id string) (Device, error) {
 	return d, nil
 }
 
-func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error) {
+func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts map[string]json.RawMessage, acks []string, results []protocol.CommandResult) ([]protocol.Command, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.devices[deviceID]
@@ -208,20 +244,44 @@ func (s *MemoryStore) Checkin(_ context.Context, deviceID, nonce string, facts m
 	for _, id := range acks {
 		acked[id] = true
 	}
-	var keep []*pendingCommand
-	var out []protocol.Command
+	byID := map[string]*pendingCommand{}
 	for _, pc := range s.commands[deviceID] {
 		// Only a command that was actually handed over can be acknowledged.
 		if !pc.sentAt.IsZero() && acked[pc.cmd.ID] {
+			pc.delivered = true
+		}
+		byID[pc.cmd.ID] = pc
+	}
+	// Results in the order listed. Only this device's commands are in byID.
+	if len(results) > protocol.MaxResultsPerCheckin {
+		results = results[:protocol.MaxResultsPerCheckin]
+	}
+	for _, res := range results {
+		pc := byID[strings.ToLower(res.ID)]
+		if pc == nil || pc.sentAt.IsZero() || pc.result != nil || !ValidResultStatus(res.Status) {
 			continue
 		}
-		if len(out) < MaxCommandsPerCheckin && (pc.sentAt.IsZero() || now.Sub(pc.sentAt) > CommandLease) {
+		pc.delivered = true
+		pc.result = &protocol.CommandResult{ID: res.ID, Status: res.Status, Detail: clipDetail(res.Detail)}
+		if res.Status == protocol.ResultSucceeded {
+			switch pc.cmd.Action {
+			case "device.isolate":
+				s.isolated[deviceID] = true
+			case "device.release":
+				s.isolated[deviceID] = false
+			}
+		}
+	}
+	var out []protocol.Command
+	for _, pc := range s.commands[deviceID] {
+		if pc.delivered || len(out) >= MaxCommandsPerCheckin {
+			continue
+		}
+		if pc.sentAt.IsZero() || now.Sub(pc.sentAt) > CommandLease {
 			pc.sentAt = now
 			out = append(out, pc.cmd)
 		}
-		keep = append(keep, pc)
 	}
-	s.commands[deviceID] = keep
 	return out, nil
 }
 
@@ -236,7 +296,44 @@ func (s *MemoryStore) QueueCommand(deviceID string, c protocol.Command) {
 func (s *MemoryStore) PendingCommands(deviceID string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.commands[deviceID])
+	n := 0
+	for _, pc := range s.commands[deviceID] {
+		if !pc.delivered {
+			n++
+		}
+	}
+	return n
+}
+
+// Result returns the recorded result of one of the device's commands.
+func (s *MemoryStore) Result(deviceID, commandID string) (protocol.CommandResult, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pc := range s.commands[deviceID] {
+		if pc.cmd.ID == commandID && pc.result != nil {
+			return *pc.result, true
+		}
+	}
+	return protocol.CommandResult{}, false
+}
+
+// Delivered reports whether a command was acknowledged or has a result.
+func (s *MemoryStore) Delivered(deviceID, commandID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pc := range s.commands[deviceID] {
+		if pc.cmd.ID == commandID {
+			return pc.delivered
+		}
+	}
+	return false
+}
+
+// Isolated reports the device's isolation flag.
+func (s *MemoryStore) Isolated(deviceID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isolated[deviceID]
 }
 
 // Facts returns the latest facts reported by a device.

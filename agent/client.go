@@ -22,7 +22,7 @@ import (
 	"github.com/alagbefranc/cyreva-desk/internal/protocol"
 )
 
-const Version = "0.0.2"
+const Version = "0.1.0"
 
 // Identity is the device's identity. DeviceID is empty while enrolment is
 // pending: the key exists on disk but the gateway has not confirmed it yet.
@@ -120,7 +120,7 @@ type Client struct {
 }
 
 func NewClient(baseURL string) *Client {
-	return &Client{BaseURL: baseURL, HTTP: &http.Client{Timeout: 30 * time.Second}, Now: time.Now}
+	return &Client{BaseURL: baseURL, HTTP: &http.Client{Timeout: 30 * time.Second, Transport: directTransport()}, Now: time.Now}
 }
 
 func (c *Client) signedPost(ctx context.Context, id *Identity, path string, body []byte, out any) error {
@@ -190,6 +190,20 @@ func (c *Client) Enrol(ctx context.Context, id *Identity, token, hostname, platf
 // commands received earlier, and returns the commands handed over. The
 // gateway rejects more than MaxAcksPerCheckin acks; Inbox.Acks stays within it.
 func (c *Client) Checkin(ctx context.Context, id *Identity, facts map[string]json.RawMessage, acks []string) ([]protocol.Command, error) {
+	return c.CheckinWithResults(ctx, id, facts, acks, nil)
+}
+
+// CheckinWithResults is Checkin that also reports final command results.
+// A result acknowledges its command, so its ID need not be in acks.
+func (c *Client) CheckinWithResults(ctx context.Context, id *Identity, facts map[string]json.RawMessage, acks []string, results []protocol.CommandResult) ([]protocol.Command, error) {
+	if len(results) > protocol.MaxResultsPerCheckin {
+		return nil, fmt.Errorf("%d results in one check-in; the limit is %d", len(results), protocol.MaxResultsPerCheckin)
+	}
+	for _, r := range results {
+		if len(r.Detail) > protocol.MaxResultDetailBytes {
+			return nil, fmt.Errorf("result detail longer than %d bytes", protocol.MaxResultDetailBytes)
+		}
+	}
 	if !id.Enrolled() {
 		return nil, errors.New("device is not enrolled")
 	}
@@ -205,6 +219,7 @@ func (c *Client) Checkin(ctx context.Context, id *Identity, facts map[string]jso
 		Nonce:        hex.EncodeToString(nonce),
 		Facts:        facts,
 		Acks:         acks,
+		Results:      results,
 	})
 	if err != nil {
 		return nil, err
@@ -212,4 +227,13 @@ func (c *Client) Checkin(ctx context.Context, id *Identity, facts map[string]jso
 	var resp protocol.CheckinResponse
 	err = c.signedPost(ctx, id, "/v1/checkin", body, &resp)
 	return resp.Commands, err
+}
+
+// directTransport never uses a proxy from the environment. Isolation keeps
+// only the gateway's own address reachable, so a check-in routed through a
+// proxy would be cut off and the device could not be released.
+func directTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return t
 }

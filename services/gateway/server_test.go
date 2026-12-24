@@ -24,7 +24,7 @@ import (
 type fixture struct {
 	store  *gateway.MemoryStore
 	srv    *httptest.Server
-	client *agent.Client
+	client *testClient
 }
 
 func setup(t *testing.T) *fixture {
@@ -32,14 +32,14 @@ func setup(t *testing.T) *fixture {
 	store := gateway.NewMemoryStore()
 	srv := httptest.NewServer(gateway.NewServer(store).Handler())
 	t.Cleanup(srv.Close)
-	return &fixture{store: store, srv: srv, client: agent.NewClient(srv.URL)}
+	return &fixture{store: store, srv: srv, client: newTestClient(srv.URL)}
 }
 
 func (f *fixture) token() string {
 	return f.store.IssueToken("clinic-a", time.Hour, time.Now())
 }
 
-func enrolWith(t *testing.T, c *agent.Client, token, host, platform string) (*agent.Identity, error) {
+func enrolWith(t *testing.T, c *testClient, token, host, platform string) (*agent.Identity, error) {
 	t.Helper()
 	id, err := agent.NewIdentity()
 	if err != nil {

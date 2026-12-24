@@ -134,16 +134,18 @@ describe("tenant isolation", () => {
 
   it("cannot update or move another clinic's rows", async () => {
     await withScope(db, { clinicId: ids.clinicA }, async (c) => {
-      const r = await c.query("update devices set hostname = 'pwned' where clinic_id = $1", [
-        ids.clinicB,
-      ]);
+      const r = await c.query("update sites set name = 'pwned' where clinic_id = $1", [ids.clinicB]);
       expect(r.rowCount).toBe(0);
     });
     await expect(
-      withScope(db, { clinicId: ids.clinicA }, (c) =>
-        c.query("update devices set clinic_id = $1", [ids.clinicB]),
-      ),
-    ).rejects.toThrow(/row-level security/);
+      withScope(db, { clinicId: ids.clinicA }, (c) => c.query("update sites set clinic_id = $1", [ids.clinicB])),
+    ).rejects.toThrow(/row-level security|same_clinic|foreign key/);
+  });
+
+  it("the application role cannot change a device row, such as its isolation flag", async () => {
+    await expect(
+      withScope(db, { clinicId: ids.clinicA }, (c) => c.query("update devices set isolated = true")),
+    ).rejects.toThrow(/permission denied/);
   });
 
   it("does not leak scope from one transaction to the next", async () => {
@@ -242,7 +244,7 @@ describe("clinic row permissions", () => {
   it("the application role cannot call the gateway functions", async () => {
     await expect(
       withScope(db, { providerId: ids.provA }, (c) =>
-        c.query("select gateway_checkin(gen_random_uuid(), 'n', '{}', '{}')"),
+        c.query("select gateway_checkin(gen_random_uuid(), 'n', '{}', '{}', '[]')"),
       ),
     ).rejects.toThrow(/permission denied/);
   });

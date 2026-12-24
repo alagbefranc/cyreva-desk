@@ -43,10 +43,36 @@ type CheckinRequest struct {
 	// only treated as delivered once it has been acknowledged; until then
 	// the gateway hands it over again after a lease.
 	Acks []string `json:"acks,omitempty"`
+	// Results are final outcomes of commands the device has finished. The
+	// gateway treats a result as an acknowledgement too.
+	Results []CommandResult `json:"results,omitempty"`
 }
 
 // Command is one allow-listed, typed action for the agent to perform.
 // There is deliberately no free-form shell command.
+// Result statuses a device may report for a command.
+const (
+	ResultSucceeded = "succeeded" // the action was carried out
+	ResultFailed    = "failed"    // it was attempted and did not work
+	ResultRefused   = "refused"   // the agent would not attempt it
+	ResultSimulated = "simulated" // observe mode: decided, logged, not done
+)
+
+// MaxResultsPerCheckin and MaxResultDetailBytes bound what a device may report.
+const (
+	MaxResultsPerCheckin = 64
+	MaxResultDetailBytes = 512
+)
+
+// CommandResult is the outcome of one command, reported once it is final.
+type CommandResult struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	// Detail is a short plain-text explanation. It must not contain secrets
+	// or patient data.
+	Detail string `json:"detail,omitempty"`
+}
+
 type Command struct {
 	ID     string            `json:"id"`
 	Action string            `json:"action"`
