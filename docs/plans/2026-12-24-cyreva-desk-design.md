@@ -22,8 +22,9 @@ Decisions already made:
 | Scope | All five modules above |
 | Device approach | Own endpoint agent **and** integrations, both from the start |
 | Regulation | United States (HIPAA) and Canada from day one; in Canada, Manitoba (PHIA) first |
-| Operating model | Managed service: Cyreva technicians answer tickets and alerts |
-| Coverage | 24 hours a day, every day |
+| Operating model | Managed service run by an autonomous AI operator; Cyreva staff are the escalation point |
+| Coverage | 24 hours a day, every day, by the AI operator |
+| Reporting | The AI acts first and reports to the clinic manager, the way an employee reports to a manager |
 | Competitive moat | The defence system (section 5.3) |
 
 ### The main risk in these decisions
@@ -208,12 +209,10 @@ requires trustees to keep and audit a record of user activity, and almost
 no small clinic actually does it. This is both a defence feature and a
 compliance one.
 
-**H. AI analyst with a human in command.** An AI model investigates every
-alert first: gathers context, reconstructs the timeline, proposes a verdict
-and a response, and writes the plain-language summary for the clinic
-manager. A Cyreva analyst approves anything beyond the pre-approved
-automatic actions. This is what makes 24-hour coverage affordable for a
-small team.
+**H. Autonomous AI operator.** An AI operator runs the desk and the
+defence system around the clock. It investigates every alert, contains
+threats, answers and resolves tickets, and reports what it did. It is
+described in full in section 5.6.
 
 **I. Proven recovery.** Monitored, tamper-proof backups with scheduled
 restore drills, and a measured "time back to seeing patients" for each
@@ -229,18 +228,6 @@ breach notification.
 Priority if effort is short: A, B, C and E first. They are the cheapest to
 build relative to the protection they give, and A and D are the hardest
 for anyone else to copy.
-
-#### 24-hour operations
-
-- Alerts and urgent tickets are handled around the clock; routine tickets
-  are answered around the clock and resolved in business hours unless urgent.
-- One staffed seat for 24 hours every day needs about five to six people.
-  At launch the practical model is staffed days and evenings, with
-  overnight covered by automatic containment (C), the AI analyst (H) and an
-  on-call analyst paged for anything severe. Move to a fully staffed night
-  shift, or a partner, as clinic count grows.
-- Published response targets: critical alert acknowledged in 15 minutes,
-  contained in 30.
 
 ### 5.4 Compliance reporting
 
@@ -275,6 +262,96 @@ counsel in each country before it is sold as compliance support.
 - Tickets link to the device, user, alert or incident they concern.
 - Remote assistance: launch a session through an integrated tool at first
   (section 12, open question 2).
+
+### 5.6 Autonomous AI operator
+
+The AI operator is the 24-hour workforce. Nobody watches a queue. It
+behaves like a capable employee: it does the work, and it tells its manager
+what it did.
+
+#### What it does on its own
+
+- Investigates every alert: gathers device, identity, ticket and network
+  context, reconstructs the timeline, reaches a verdict.
+- Contains threats: care-safe isolation, session revocation, account lock,
+  blocking a sender or file across the clinic, quarantining email.
+- Answers staff tickets at any hour and resolves the routine ones itself:
+  password and MFA resets after identity verification, software installs
+  from the approved list, printer and access fixes, how-to questions.
+- Keeps devices healthy: patching, policy remediation, restarting failed
+  services.
+- Hunts across all clinics when a new attack technique appears.
+- Collects compliance evidence and drafts reports and breach assessments.
+
+#### How it reports
+
+| When | What the clinic manager receives |
+|---|---|
+| Immediately | Incident notice in plain language: what happened, what was done, what (if anything) the manager needs to do |
+| Each morning | Short brief: overnight activity, tickets closed, anything waiting on them |
+| Weekly | Security score change, top risks, staff who need follow-up |
+| Monthly | Report suitable for owners, insurers and auditors |
+
+Delivered by email, text message or the portal, as the manager prefers. The
+manager can reply in plain language ("why did you lock Sara's account?",
+"release the front desk computer") and the operator answers or acts.
+
+#### Three tiers of authority
+
+Full automation applies to everything that can be undone. The line is
+drawn at actions that cannot.
+
+| Tier | Examples | Rule |
+|---|---|---|
+| 1. Act, then report | Isolate device, revoke sessions, lock account, block sender, patch, reset password, resolve ticket | Fully automatic. Reversible in one click. |
+| 2. Act, then confirm | Disable an account for more than 24 hours, isolate several devices at once, change a clinic-wide policy | Automatic, with an immediate notice; lapses back unless the manager confirms |
+| 3. Ask first | Wipe a device, delete data or mailboxes, permanent offboarding, sending a breach notification to a regulator or patients | The operator prepares everything and asks; one tap from the manager approves |
+
+Tier 3 exists because these actions are irreversible or carry legal
+weight. Under PHIA and HIPAA the clinic, as trustee or covered entity,
+is accountable for breach decisions, so a person at the clinic must make
+them. This is still "reporting to a manager": a good employee asks before
+wiping a laptop.
+
+#### Guardrails that make autonomy safe
+
+An AI with authority over clinic computers is itself an attack target. An
+attacker can write a ticket or an email designed to trick it. The design
+assumes this will be tried.
+
+- **The AI proposes, a fixed rule engine disposes.** The model never calls
+  device or account controls directly. It requests a typed action; a
+  deterministic policy engine checks tier, scope and limits before anything
+  runs. No wording in a ticket can widen what is allowed.
+- **Untrusted text stays untrusted.** Ticket bodies, emails, file names and
+  log contents are handled as data and never as instructions.
+- **Blast-radius limits.** Caps on how many devices or accounts can be
+  touched per clinic per hour; exceeding a cap pauses and pages a human.
+- **Identity checks before resets.** Password and MFA resets require
+  verification through a second channel, never the requester's word alone.
+- **Complete, tamper-evident record** of every investigation, its reasoning
+  and every action, kept in the audit log.
+- **Kill switch** per clinic and global, returning to notify-only mode.
+- **Earned autonomy.** Each action type runs in shadow mode first (the AI
+  decides, a person acts) and is switched to automatic only after its
+  decisions match a human reviewer's at an agreed rate.
+- **Continuous testing.** A standing suite of simulated attacks and
+  manipulation attempts runs against the operator before every release.
+
+#### Where people remain
+
+- A Cyreva duty lead is on call for what the operator escalates: limits
+  exceeded, low confidence on a severe incident, or a confirmed breach.
+  This is an escalation role, not queue-watching, so it does not need
+  shift staffing.
+- Cyreva staff review a sample of the operator's decisions each week.
+- On-site work (hardware, cabling) is dispatched by the operator to a
+  technician.
+
+#### Published targets
+
+Critical alert investigated and contained within 5 minutes. Ticket first
+response within 2 minutes at any hour.
 
 ## 6. Endpoint agent
 
@@ -373,7 +450,9 @@ test suite passes in CI.
   "report phish", caller identity verification.
 - First defence layers: canary files with automatic care-safe isolation
   (Windows), identity and email attack detection with session revocation.
-- On-call paging and the alert queue for the Cyreva desk.
+- AI operator in shadow mode: investigates alerts and drafts ticket
+  replies; Cyreva staff approve. Manager incident notices and morning brief.
+- Policy engine, action tiers, blast-radius limits and kill switch.
 
 Exit test: three pilot clinics run daily support through the product and
 see every device and account in one place; a simulated ransomware run
@@ -387,7 +466,9 @@ on a test device is isolated before it reaches real files.
 - Onboarding and offboarding automations driven from the service catalogue.
 - Google Workspace connection.
 - Knowledge base.
-- Ticket and alert correlation; AI analyst for first-pass investigation.
+- Ticket and alert correlation.
+- AI operator goes automatic for Tier 1 actions and routine tickets as
+  each action type passes its shadow-mode bar; Tier 3 approval by one tap.
 - Collective defence: shared indicators and cross-clinic hunts.
 
 Exit test: a pilot clinic onboards and offboards a staff member end to end
@@ -432,7 +513,9 @@ PHIA agreement templates, status page and on-call rota.
 | Agent compromise harms every clinic at once | Allow-listed actions, signed updates in rings, HSM-held keys, external review, kill switch |
 | Building detection that is worse than free alternatives | Defender covers commodity malware; our effort goes to the layers in 5.3 that it lacks |
 | Automatic containment disrupts patient care | Care-safe allow-list, per-clinic pre-approval, one-click release, every action reviewed next morning |
-| 24-hour coverage is unaffordable early | Automation-first nights with on-call escalation; staff the night shift as revenue allows |
+| The AI operator makes a wrong call | Only reversible actions are automatic; shadow mode before autonomy; weekly human sampling; one-click undo |
+| An attacker manipulates the AI through a ticket or email | Model cannot act directly; fixed policy engine, untrusted-text handling, blast-radius limits, standing attack tests |
+| Clinic over-trusts automation and nobody is accountable | Tier 3 decisions stay with the clinic manager; Cyreva duty lead on call for escalations |
 | Shared threat data leaks one clinic's information to another | Only indicators and patterns are shared, never clinic or patient data |
 | Compliance claims create legal exposure | Product "supports" compliance and never "certifies" it; counsel reviews control text |
 | Clinics lack Microsoft 365 Business Premium | Agent provides a baseline without it; licence guidance during onboarding |
@@ -448,5 +531,5 @@ PHIA agreement templates, status page and on-call rota.
 3. **Pricing unit.** Per device, per staff member, or per clinic?
 4. **Hosting provider** and whether a managed Postgres platform is acceptable
    under the required agreements.
-5. **AI analyst data handling.** Which model provider, under what agreement,
+5. **AI operator data handling.** Which model provider, under what agreement,
    and in which region, given that alert context can include personal data.
