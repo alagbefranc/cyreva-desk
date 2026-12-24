@@ -1,7 +1,9 @@
-# 0005: Neon as the development database; not yet the Canadian production home
+# 0005: Neon for development and production, in AWS US East 2 (Ohio)
 
 ## Status
-Accepted for development. Production hosting stays open.
+Accepted. On 2026-12-24 the owner chose Neon for production as well, in the
+region closest to Manitoba. Two conditions below must be met before any real
+clinic data is stored.
 
 ## What was checked (2026-12-24)
 A Neon project `cyreva-desk-dev` (Postgres 16, AWS US East 2, database `cyreva`)
@@ -21,8 +23,14 @@ it SET-only membership.
 
 ## Constraints that shape how we use it
 - **No Canadian region.** Neon lists US, EU, UK, Asia-Pacific and South America
-  regions only. The plan keeps a Manitoba clinic's data in Canada, so the
-  Canadian cell cannot be on Neon today.
+  regions only. The closest to Winnipeg is `aws-us-east-2` (Ohio, about
+  1,560 km), ahead of Oregon (about 1,740 km) and N. Virginia (about 1,960 km).
+  Ohio also has every Neon backend service. Production therefore runs in Ohio,
+  and Manitoba clinic data is stored in the United States. This replaces the
+  plan's earlier "data stays in Canada" design and needs two things before a
+  Manitoba pilot: privacy counsel confirming it is acceptable under PHIA, and
+  clinics being told in their agreement that data is held in the US. If Neon
+  adds a Canadian region, Canadian clinics move there.
 - **HIPAA needs the Scale plan** and a BAA accepted at organisation level; the
   account is on Launch. Enabling HIPAA on a project cannot be undone. Until
   then no real clinic data goes into Neon.

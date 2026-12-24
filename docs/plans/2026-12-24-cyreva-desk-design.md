@@ -405,9 +405,14 @@ security review of the agent and gateway.
 | Auth | OIDC with Microsoft and Google, passkeys | Clinics already have one of these |
 | Infrastructure | Terraform, containers, CI with signed artefacts | Two identical regional cells |
 
-Managed Postgres platforms such as Supabase can be used if their HIPAA
-add-on and a Canadian region are confirmed under contract before any real
-clinic data is stored.
+**Update, 2026-12-24:** the database is Neon, for development and production,
+in AWS US East 2 (Ohio), the Neon region closest to Manitoba. Neon has no
+Canadian region, so until it does there is one production cell and Manitoba
+clinic data is stored in the United States. The `ca` cell described in
+section 4 is deferred, not dropped. Before a Manitoba pilot, privacy counsel
+must confirm this under PHIA and clinic agreements must state where data is
+held. Before any real clinic data, the Neon organisation must be on the Scale
+plan with HIPAA enabled. See `docs/adr/0005-neon-evaluation.md`.
 
 Repository layout (monorepo):
 
