@@ -1,5 +1,5 @@
 // Package gateway is the only service endpoint agents talk to. It enrols
-// devices, serves authenticated check-ins and takes support tickets.
+// devices, serves authenticated check-ins and takes support tickets and alerts.
 package gateway
 
 import (
@@ -25,7 +25,8 @@ import (
 
 const maxBodyBytes = 64 << 10
 
-// How long a request beyond the enrolment limit waits for its look-up, and how long that may take.
+// How long a request beyond the enrolment limit waits for its token look-up,
+// and how long one look-up call may take. See enrol_lane.go.
 const overLaneWait = 2 * time.Second
 
 const (
@@ -36,6 +37,32 @@ const (
 )
 
 var factKey = regexp.MustCompile(`^[a-z0-9_.]{1,64}$`)
+
+// knownFacts is the closed list of fact names the platform keeps: the names
+// the agent sends (agent/inventory.go and the decoys.* facts of
+// agent/loop.go). A fact name is device-written text that readers of
+// GET /devices, the AI operator among them, see unmarked, and the alphabet
+// of factKey is enough to write sentences in; a name from this list is the
+// platform's word, not the device's. A well-formed fact under another name
+// is dropped, not refused: a check-in also carries results and collects
+// commands, and an agent newer than the gateway must still be able to make
+// one. A new agent fact needs its name added here.
+var knownFacts = map[string]bool{
+	"agent.version":        true,
+	"os.platform":          true,
+	"os.arch":              true,
+	"os.version":           true,
+	"host.name":            true,
+	"host.cpu_count":       true,
+	"disk.encryption":      true,
+	"decoys.state":         true,
+	"decoys.watched":       true,
+	"decoys.dirs_unusable": true,
+	"decoys.staff_dirs":    true,
+}
+
+// KnownFact reports whether the gateway keeps a fact of this name.
+func KnownFact(name string) bool { return knownFacts[name] }
 
 var allowedPlatforms = map[string]bool{"windows": true, "macos": true, "linux": true}
 
@@ -108,11 +135,20 @@ type Limits struct {
 	// Beyond it a request is answered 503 at once.
 	PerDevice int
 	// EnrolPerAddress is how many enrolment requests one source address may
-	// make in EnrolWindow, valid or not; further ones are answered 429 before
-	// the body is read. Negative: no limit. An IPv6 source is counted by its
-	// /64. At most maxEnrolSources sources are remembered; while that many
-	// are active, a source not among them is not limited.
+	// make in EnrolWindow, valid or not. A further one is still read (its
+	// body, at most 64 KB, within overBodyWait) and goes ahead only if it is
+	// a whole, signed enrolment whose token is a live one; anything else is
+	// answered 429. So the limit bounds requests that cannot enrol; it does
+	// not slow down enrolments with live tokens, and it does not bound token
+	// guesses (see enrol_lane.go and ADR 0008). Negative: no limit. An IPv6
+	// source is counted by its /64. At most maxEnrolSources sources are
+	// remembered; while that many are active, a source not among them is
+	// not limited.
 	EnrolPerAddress int
+	// OverLimitLookups is how many token look-ups for requests beyond
+	// EnrolPerAddress may be in the database at a time (each one statement
+	// for up to overBatch requests, on one pooled connection).
+	OverLimitLookups int
 	// EnrolWindow is the time in which a source's whole allowance comes back.
 	EnrolWindow time.Duration
 	// TrustedProxies are the reverse proxies whose X-Forwarded-For is
@@ -140,8 +176,8 @@ type Server struct {
 	limits Limits
 	gate   *gate
 	enrols *addressLimiter
-	// Requests beyond a source's enrolment limit are looked at this many at a time.
-	overLane chan struct{}
+	// Token look-ups for requests beyond a source's enrolment limit.
+	lane *enrolLane
 }
 
 func NewServer(store Store) *Server {
@@ -170,7 +206,10 @@ func NewServerWith(store Store, l Limits) *Server {
 	if l.EnrolWindow <= 0 {
 		l.EnrolWindow = DefaultEnrolWindow
 	}
-	s := &Server{store: store, now: time.Now, limits: l, gate: &gate{keys: map[string]*gateKey{}}, overLane: make(chan struct{}, 2)}
+	if l.OverLimitLookups <= 0 {
+		l.OverLimitLookups = DefaultOverLimitLookups
+	}
+	s := &Server{store: store, now: time.Now, limits: l, gate: &gate{keys: map[string]*gateKey{}}, lane: newEnrolLane(store, l.OverLimitLookups)}
 	if l.EnrolPerAddress > 0 {
 		s.enrols = newAddressLimiter(l.EnrolPerAddress, l.EnrolWindow)
 	}
@@ -255,12 +294,7 @@ func newAddressLimiter(burst int, window time.Duration) *addressLimiter {
 // allow reports whether source may make a request now and, if not, after how
 // many seconds it may.
 func (l *addressLimiter) allow(source netip.Addr, now time.Time) (bool, int) {
-	if source.Is6() {
-		// One subscriber usually holds a whole /64.
-		if p, err := source.Prefix(64); err == nil {
-			source = p.Addr()
-		}
-	}
+	source = countedSource(source)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	b := l.sources[source]
@@ -288,6 +322,18 @@ func (l *addressLimiter) allow(source netip.Addr, now time.Time) (bool, int) {
 	}
 	b.left--
 	return true, 0
+}
+
+// countedSource is the address a source is counted under, by the limit and
+// by its share of the look-up lane: an IPv6 address is its /64.
+func countedSource(source netip.Addr) netip.Addr {
+	if source.Is6() {
+		// One subscriber usually holds a whole /64.
+		if p, err := source.Prefix(64); err == nil {
+			return p.Addr()
+		}
+	}
+	return source
 }
 
 // minProxyPrefix is the widest range ParseTrustedProxies accepts, as the
@@ -391,6 +437,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/enrol", s.handleEnrol)
 	mux.HandleFunc("POST /v1/checkin", s.handleCheckin)
 	mux.HandleFunc("POST /v1/tickets", s.handleTicket)
+	mux.HandleFunc("POST /v1/alerts", s.handleAlert)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -421,11 +468,13 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 	// can call. A source over its limit is not turned away unread, though:
 	// behind a reverse proxy or a shared office address many callers have one
 	// source, and one of them must not be able to stop the others enrolling.
-	// So a request beyond the limit is still looked at, two at a time, and
-	// goes ahead only if its token is a live one; anything else gets 429.
+	// So a request beyond the limit goes ahead if it is a whole, signed
+	// enrolment whose token is a live one; anything else gets the same 429.
+	// See enrol_lane.go for what bounds that.
 	over, after := false, 0
+	source := s.sourceAddress(r)
 	if s.enrols != nil {
-		if ok, wait := s.enrols.allow(s.sourceAddress(r), s.now()); !ok {
+		if ok, wait := s.enrols.allow(source, s.now()); !ok {
 			over, after = true, wait
 		}
 	}
@@ -433,63 +482,64 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", strconv.Itoa(after))
 		fail(w, http.StatusTooManyRequests, "too many enrolment requests from this address")
 	}
+	var body []byte
 	if over {
-		select {
-		case s.overLane <- struct{}{}:
-		case <-time.After(overLaneWait):
-			tooMany()
-			return
-		case <-r.Context().Done():
-			tooMany()
-			return
-		}
-		released := false
-		release := func() {
-			if !released {
-				released = true
-				<-s.overLane
-			}
-		}
-		defer release()
-		body, ok := readBody(w, r)
-		if !ok {
-			return
-		}
-		var req protocol.EnrolRequest
-		pub := []byte(nil)
-		if json.Unmarshal(body, &req) == nil {
-			pub, _ = base64.StdEncoding.DecodeString(req.PublicKey)
-		}
-		if len(pub) != ed25519.PublicKeySize {
-			tooMany()
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), overLaneWait)
-		_, err := s.store.EnrolClinic(ctx, req.Token, ed25519.PublicKey(pub))
-		cancel()
-		release()
+		// The whole body within overBodyWait, not the server's ReadTimeout:
+		// a sender that stalls is let go, and nothing is held meanwhile but
+		// its own connection.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(overBodyWait))
+		var err error
+		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				fail(w, http.StatusRequestEntityTooLarge, "body too large")
+				return
+			}
+			w.Header().Set("Connection", "close")
 			tooMany()
 			return
 		}
-		r.Body = io.NopCloser(bytes.NewReader(body))
-	}
-	body, ok := readBody(w, r)
-	if !ok {
-		return
+		_ = rc.SetReadDeadline(time.Time{})
+	} else {
+		var ok bool
+		if body, ok = readBody(w, r); !ok {
+			return
+		}
 	}
 	var req protocol.EnrolRequest
 	if err := json.Unmarshal(body, &req); err != nil {
+		if over {
+			tooMany()
+			return
+		}
 		fail(w, http.StatusBadRequest, "malformed request")
 		return
 	}
 	pub, err := base64.StdEncoding.DecodeString(req.PublicKey)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
+		if over {
+			tooMany()
+			return
+		}
 		fail(w, http.StatusBadRequest, "public_key must be a base64 ed25519 key")
 		return
 	}
 	if req.Hostname == "" || len(req.Hostname) > maxHostname || !allowedPlatforms[req.Platform] {
+		if over {
+			tooMany()
+			return
+		}
 		fail(w, http.StatusBadRequest, "hostname or platform invalid")
+		return
+	}
+	// Beyond the limit, a question the database has just answered "not a
+	// live token" (this token, this key) is not asked again and its
+	// signature not checked again: a signed request can be replayed without
+	// signing, and every refusal beyond the limit reads the same anyway.
+	if over && (!enrolTokenShape.MatchString(req.Token) || s.lane.justRefused(req.Token, ed25519.PublicKey(pub))) {
+		tooMany()
 		return
 	}
 	// Proof of possession: the request must be signed with the key being
@@ -497,6 +547,10 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 	if err := protocol.Verify(ed25519.PublicKey(pub), "", r.Method, r.URL.Path,
 		r.Header.Get(protocol.HeaderTimestamp), r.Header.Get(protocol.HeaderSignature),
 		body, s.now()); err != nil {
+		if over {
+			tooMany()
+			return
+		}
 		fail(w, http.StatusUnauthorized, "enrolment request is not signed with the enrolled key")
 		return
 	}
@@ -505,18 +559,37 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 	// Which clinic the token enrols into, by a read that takes no lock. A
 	// token that is unknown, expired, or used by another key is refused here
 	// and takes no place: a flood of them cannot keep real enrolments out.
-	clinic, err := s.store.EnrolClinic(ctx, req.Token, ed25519.PublicKey(pub))
-	if errors.Is(err, ErrTokenInvalid) {
-		fail(w, http.StatusUnauthorized, "enrolment token rejected")
-		return
-	}
-	if busy(err) {
-		failBusy(w)
-		return
-	}
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "could not enrol device")
-		return
+	var clinic string
+	if over {
+		// Only a whole, signed request has its token looked at, and a token
+		// that is not of the shape the product issues is not looked up at
+		// all. The look-up waits its turn in the lane for at most
+		// overLaneWait; whatever it says but "live" is the 429.
+		if !enrolTokenShape.MatchString(req.Token) {
+			tooMany()
+			return
+		}
+		laneCtx, laneCancel := context.WithTimeout(r.Context(), overLaneWait)
+		clinic, err = s.lane.clinic(laneCtx, countedSource(source), req.Token, ed25519.PublicKey(pub))
+		laneCancel()
+		if err != nil {
+			tooMany()
+			return
+		}
+	} else {
+		clinic, err = s.store.EnrolClinic(ctx, req.Token, ed25519.PublicKey(pub))
+		if errors.Is(err, ErrTokenInvalid) {
+			fail(w, http.StatusUnauthorized, "enrolment token rejected")
+			return
+		}
+		if busy(err) {
+			failBusy(w)
+			return
+		}
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "could not enrol device")
+			return
+		}
 	}
 	// Enrolments wait per clinic, as check-ins do, and per token.
 	leave, err := s.gate.enter(ctx, enrolmentsKey(clinic), string(hashToken(req.Token)),
@@ -587,6 +660,13 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		if !factKey.MatchString(k) || len(v) > maxFactValueLen {
 			fail(w, http.StatusBadRequest, "invalid fact name or oversized value")
 			return
+		}
+	}
+	// Only facts under names the platform knows reach the store, whichever
+	// store it is (see knownFacts).
+	for k := range req.Facts {
+		if !knownFacts[k] {
+			delete(req.Facts, k)
 		}
 	}
 	if len(req.Acks) > maxAcks {
@@ -703,6 +783,148 @@ func (s *Server) handleTicket(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusCreated, protocol.TicketResponse{TicketID: t.ID, Number: t.Number})
 	}
+}
+
+// handleAlert records an alert a device reports about itself. The request is
+// signed like a check-in and waits at the same per-clinic gate as check-ins
+// and tickets. The alert is the device's claim: it is passed to the store and
+// nowhere else, never logged and never echoed in a response, and the gateway
+// decides nothing from it. Its detail may name files, programs and users.
+func (s *Server) handleAlert(w http.ResponseWriter, r *http.Request) {
+	body, ok := readBody(w, r)
+	if !ok {
+		return
+	}
+	deny := func() { fail(w, http.StatusUnauthorized, "not authenticated") }
+	ctx, cancel := context.WithTimeout(r.Context(), s.limits.StoreTimeout)
+	defer cancel()
+
+	dev, err := s.store.Device(ctx, r.Header.Get(protocol.HeaderDeviceID))
+	if err != nil {
+		deny()
+		return
+	}
+	if err := protocol.Verify(dev.PublicKey, dev.ID, r.Method, r.URL.Path,
+		r.Header.Get(protocol.HeaderTimestamp), r.Header.Get(protocol.HeaderSignature),
+		body, s.now()); err != nil {
+		deny()
+		return
+	}
+	const invalid = "kind, severity, dedup_key or detail not acceptable"
+	req, ok := decodeAlertRequest(body)
+	if !ok || !protocol.ValidNonce(req.Nonce) {
+		fail(w, http.StatusBadRequest, "malformed request")
+		return
+	}
+	alert := Alert{Kind: req.Kind, Severity: req.Severity, DedupKey: req.DedupKey, Detail: req.Detail}
+	if !ValidAlert(alert) {
+		fail(w, http.StatusBadRequest, invalid)
+		return
+	}
+	leave, err := s.gate.enter(ctx, dev.ClinicID, dev.ID, s.limits.PerClinic, s.limits.WaitingPerClinic, s.limits.PerDevice)
+	if err != nil {
+		failBusy(w)
+		return
+	}
+	defer leave()
+	// The device the alert is recorded for is the one whose key signed the request.
+	got, err := s.store.ReportAlert(ctx, dev.ID, req.Nonce, alert)
+	switch {
+	case errors.Is(err, ErrAlertRate):
+		w.Header().Set("Retry-After", "600")
+		fail(w, http.StatusTooManyRequests, "too many alerts from this device")
+	case errors.Is(err, ErrAlertInvalid):
+		fail(w, http.StatusBadRequest, invalid)
+	case errors.Is(err, ErrNonceInvalid):
+		fail(w, http.StatusBadRequest, "malformed request")
+	case busy(err):
+		failBusy(w)
+	case errors.Is(err, ErrReplay) || errors.Is(err, ErrDeviceUnknown):
+		deny()
+	case err != nil:
+		fail(w, http.StatusInternalServerError, "could not record alert")
+	case got.Repeat:
+		writeJSON(w, http.StatusOK, protocol.AlertResponse{AlertID: got.ID, Repeat: true})
+	default:
+		writeJSON(w, http.StatusCreated, protocol.AlertResponse{AlertID: got.ID})
+	}
+}
+
+// decodeAlertRequest reads an alert request strictly, as decodeTicketRequest
+// does: one JSON object whose members are "nonce", "kind", "severity",
+// "dedup_key" (strings) and "detail" (an object of strings), spelled exactly
+// so and each at most once, with nothing after the object. A member this
+// version does not know ("device_id", "action", "target", ...) makes the
+// request malformed; it is not dropped. Inside "detail" a name given twice is
+// malformed too; which names are allowed there is ValidAlertDetail's business.
+func decodeAlertRequest(body []byte) (protocol.AlertRequest, bool) {
+	var req protocol.AlertRequest
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return req, false
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		name, isString := tok.(string)
+		if err != nil || !isString || seen[name] {
+			return req, false
+		}
+		seen[name] = true
+		tok, err = dec.Token()
+		if err != nil {
+			return req, false
+		}
+		if name == "detail" {
+			if tok != json.Delim('{') {
+				return req, false
+			}
+			req.Detail = map[string]string{}
+			for dec.More() {
+				tok, err := dec.Token()
+				key, isString := tok.(string)
+				if err != nil || !isString {
+					return req, false
+				}
+				if _, dup := req.Detail[key]; dup {
+					return req, false
+				}
+				tok, err = dec.Token()
+				value, isString := tok.(string)
+				if err != nil || !isString {
+					return req, false
+				}
+				req.Detail[key] = value
+			}
+			if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+				return req, false
+			}
+			continue
+		}
+		value, isString := tok.(string)
+		if !isString {
+			return req, false
+		}
+		switch name {
+		case "nonce":
+			req.Nonce = value
+		case "kind":
+			req.Kind = value
+		case "severity":
+			req.Severity = value
+		case "dedup_key":
+			req.DedupKey = value
+		default:
+			return req, false
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return req, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return req, false
+	}
+	return req, true
 }
 
 // decodeTicketRequest reads a ticket request strictly: one JSON object whose

@@ -6,9 +6,16 @@
 # runs in observe mode (its default): nothing on this machine is changed.
 # Then the agent opens a support ticket through the gateway, the AI operator
 # answers it, and the manager sees the answer but not the internal note.
-# It ends with one pass of the connector over an account command. No clinic is
+# Then one pass of the connector over an account command. No clinic is
 # connected to Microsoft 365 here, so the connector has nothing to call and
 # makes no network request.
+# It ends with the decoys: a second device runs the agent as a service does,
+# one of its decoy files is overwritten, and the alert, the isolate requested
+# by detection:decoy, its delivery and the simulated result are followed
+# through the API, and then a release by a technician after which the next
+# touched decoy is a new alert with its own isolate; a fourth device's decoy is touched 35 times and then
+# overwritten, and the overwrite is still answered; then, with the kill switch
+# on, a third device's alert leads to no isolate.
 #
 # Needs: DATABASE_URL (privileged, pointing at an EMPTY database), jq, curl,
 # psql. Ports: SMOKE_API_PORT (default 18080), SMOKE_GATEWAY_PORT (18443).
@@ -23,7 +30,7 @@ cleanup() { kill "${pids[@]}" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 fail() {
   echo "SMOKE FAILED: $*" >&2
-  for l in api gateway connector; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
+  for l in api gateway connector b c d; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
   exit 1
 }
 expect() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok   $1"; }
@@ -63,7 +70,7 @@ token=$(call "$mgr" POST /enrolment-tokens | jq -r .token)
 agent -enrol-token "$token" > "$work/a1.log" || fail "agent enrolment: $(cat "$work/a1.log")"
 device=$(jq -r .device_id "$work/identity.json")
 expect "device appears with inventory" \
-  "$(call "$mgr" GET /devices | jq -r '.devices[0].facts["os.platform"]')" "$(go env GOOS)"
+  "$(call "$mgr" GET /devices | jq -r '.devices[0].facts["os.platform"].text')" "$(go env GOOS)"
 
 expect "AI isolation without autonomy stays in shadow" \
   "$(call "$ai" POST /actions "{\"action\":\"device.isolate\",\"targetId\":\"$device\"}" | jq -r .outcome)" shadow
@@ -113,10 +120,14 @@ expect "each delivery is in the audit log" \
 result() { # action-request-id field
   call "$mgr" GET /actions | jq -r --arg id "$1" --arg f "$2" '.actions[] | select(.id == $id) | .[$f]'
 }
+# The device's own words about a result come marked as untrusted text.
+result_text() { # action-request-id
+  call "$mgr" GET /actions | jq -r --arg id "$1" '.actions[] | select(.id == $id) | .resultDetail | select(.untrusted == true) | .text'
+}
 expect "isolate in observe mode ends simulated" "$(result "$isolate_id" resultStatus)" simulated
-expect "isolate result says nothing was changed" "$(result "$isolate_id" resultDetail)" "observe mode: nothing was changed"
+expect "isolate result says nothing was changed" "$(result_text "$isolate_id")" "observe mode: nothing was changed"
 expect "wipe is refused by the agent" "$(result "$wipe_id" resultStatus)" refused
-expect "wipe refusal says why" "$(result "$wipe_id" resultDetail)" "not supported by this agent version"
+expect "wipe refusal says why" "$(result_text "$wipe_id")" "not supported by this agent version"
 
 # A support ticket, opened on the clinic computer with the device's key. Both
 # texts go in on standard input, so they are not in the process list.
@@ -170,7 +181,173 @@ M365_CLIENT_ID=00000000-0000-4000-8000-000000000000 M365_CLIENT_SECRET="smoke-$(
   || fail "connector pass failed"
 grep -q "OBSERVE MODE" "$work/connector.log" || fail "connector did not announce observe mode"
 expect "connector refuses the lock: no Microsoft 365 link" "$(result "$lock_id" resultStatus)" refused
-expect "connector says why" "$(result "$lock_id" resultDetail)" "Microsoft 365 is not connected for this clinic"
+expect "connector says why" "$(result_text "$lock_id")" "Microsoft 365 is not connected for this clinic"
 expect "the account command was never sent to the device" \
   "$(sql "select count(*) from audit_log where clinic_id = '$clinic' and actor = 'gateway' and detail->>'action' like 'account.%'")" 0
+
+# Decoys. A second device runs the agent the way a service does (not -once),
+# checking in once a minute, so only the prompt check-in after the alert can
+# bring the isolate within the time this test waits.
+expect "technician records the clinic's care-safe allow-list" \
+  "$(call "$tech" PUT /isolation-allow-list '{"allow":["ehr.example.test"]}' | jq -r '.allow | join(",")')" "ehr.example.test"
+mkdir "$work/b" "$work/c"
+token=$(call "$mgr" POST /enrolment-tokens | jq -r .token)
+"$work/agent" -gateway "http://127.0.0.1:$gw_port" -identity "$work/b/identity.json" -enrol-token "$token" \
+  -interval 60s -decoy-interval 500ms > "$work/b.log" 2>&1 & agent_b=$!; pids+=($agent_b)
+decoy_b="$work/b/Clinic-Records/Patient_Export.csv"
+for _ in $(seq 1 50); do
+  [ -f "$decoy_b" ] && grep -q "checked in" "$work/b.log" && break
+  sleep 0.2
+done
+[ -f "$decoy_b" ] || fail "agent placed no decoys: $(cat "$work/b.log")"
+grep -q "OBSERVE MODE" "$work/b.log" || fail "second agent is not in observe mode"
+device_b=$(jq -r .device_id "$work/b/identity.json")
+sleep 1.5 # a few looks with nothing changed
+expect "placing and watching decoys reports nothing" \
+  "$(call "$mgr" GET "/alerts?deviceId=$device_b" | jq -r '.alerts | length')" 0
+# What ransomware does to a file: the content is replaced.
+head -c 300 /dev/urandom | base64 > "$decoy_b"
+alert_b=""
+for _ in $(seq 1 100); do
+  alert_b=$(call "$mgr" GET "/alerts?deviceId=$device_b" | jq -r '.alerts[0].id // empty')
+  [ -n "$alert_b" ] && break
+  sleep 0.1
+done
+[ -n "$alert_b" ] || fail "no alert reached the API: $(cat "$work/b.log")"
+seen=$(call "$mgr" GET "/alerts/$alert_b")
+expect "the alert names the kind, severity and device" \
+  "$(jq -r '[.alert.kind, .alert.severity, .alert.deviceId] | join(" ")' <<<"$seen")" "decoy.touched high $device_b"
+expect "its detail is marked untrusted and says what was done to which decoy" \
+  "$(jq -c '[.alert.detail.untrusted, .alert.dedupKey.untrusted, .alert.detail.fields.operation, .alert.detail.fields.decoy]' <<<"$seen")" \
+  '[true,true,"write","patient-export"]'
+# The device reports its result about ten seconds after it got the command.
+for _ in $(seq 1 120); do
+  seen=$(call "$mgr" GET "/alerts/$alert_b")
+  [ "$(jq -r '.alert.response.result // empty' <<<"$seen")" != "" ] && break
+  sleep 0.5
+done
+expect "the isolate was requested by detection:decoy for that device, through the policy engine" \
+  "$(jq -r '[.action.requestedBy, .action.requesterId, .action.action, .action.targetId, .action.outcome] | join(" ")' <<<"$seen")" \
+  "detection decoy device.isolate $device_b execute"
+expect "the command carries the clinic's allow-list and was delivered once" \
+  "$(sql "select string_agg(action || '=' || status || ' allow=' || (params->>'allow'), ' ') from commands where target_id = '$device_b'")" \
+  "device.isolate=delivered allow=ehr.example.test"
+expect "the device, in observe mode, reported it as simulated" \
+  "$(jq -r '[.action.resultStatus, (.action.resultDetail | select(.untrusted == true) | .text)] | join(": ")' <<<"$seen")" "simulated: observe mode: nothing was changed"
+expect "so the alert is open again and says simulated; it is not called contained" \
+  "$(jq -r '[.alert.status, .alert.response.outcome, .alert.response.result] | join(" ")' <<<"$seen")" "open execute simulated"
+expect "the isolate was queued within five seconds of the alert" \
+  "$(sql "select extract(epoch from c.created_at - a.created_at) < 5 from alerts a join commands c on c.action_request_id = a.action_request_id where a.id = '$alert_b'")" t
+grep -q "device.isolate -> simulated" "$work/b.log" || fail "second agent did not simulate the isolate: $(cat "$work/b.log")"
+expect "each step of the alert is in the audit log" \
+  "$(sql "select string_agg(event, ' ' order by seq) from audit_log where clinic_id = '$clinic' and detail->>'alert_id' = '$alert_b'")" \
+  "alert.reported action.requested alert.response alert.response_result"
+# A person releases the device and the attack goes on. When the agent carries
+# out the release (here: simulates it) it starts a new incident and watches
+# the changed decoy again, so the next touch is a new alert with its own
+# isolate. Before, the agent sent nothing more about the incident it had
+# already reported, and nothing isolated the device again.
+release=$(call "$tech" POST /actions "{\"action\":\"device.release\",\"targetId\":\"$device_b\"}")
+[ -n "$(jq -r '.id // empty' <<<"$release")" ] || fail "the release was not requested: $release"
+for _ in $(seq 1 180); do
+  grep -q "device.release -> simulated" "$work/b.log" && break
+  sleep 0.5
+done
+grep -q "device.release -> simulated" "$work/b.log" || fail "second agent did not get the release: $(cat "$work/b.log")"
+grep -q "the device was released: changes from now on are a new incident" "$work/b.log" || fail "second agent did not re-arm its decoys: $(cat "$work/b.log")"
+head -c 300 /dev/urandom | base64 > "$work/b/Clinic-Records/Passwords.txt"
+for _ in $(seq 1 100); do
+  seen=$(call "$mgr" GET "/alerts?deviceId=$device_b")
+  [ "$(jq -r '.alerts | length' <<<"$seen")" = 2 ] && break
+  sleep 0.1
+done
+expect "a decoy touched after the release is a new alert, not a count on the old one" \
+  "$(jq -r --arg old "$alert_b" '[(.alerts | length), (.alerts[] | select(.id != $old) | .severity, .reportCount), (.alerts[] | select(.id == $old) | .reportCount)] | join(" ")' <<<"$seen")" "2 high 1 1"
+for _ in $(seq 1 100); do
+  [ "$(sql "select count(*) from commands where target_id = '$device_b' and action = 'device.isolate'")" = 2 ] && break
+  sleep 0.1
+done
+expect "and it is answered with a second isolate for that device" \
+  "$(sql "select count(*) from commands where target_id = '$device_b' and action = 'device.isolate'")" 2
+# The file changed before the release is watched again as it is now.
+head -c 300 /dev/urandom | base64 > "$decoy_b"
+for _ in $(seq 1 100); do
+  seen=$(call "$mgr" GET "/alerts?deviceId=$device_b")
+  [ "$(jq -r --arg old "$alert_b" '.alerts[] | select(.id != $old) | .reportCount' <<<"$seen")" = 2 ] && break
+  sleep 0.1
+done
+expect "a further change to the decoy that was already changed is reported again" \
+  "$(jq -r --arg old "$alert_b" '[.alerts[] | select(.id != $old) | .severity, .reportCount] | join(" ")' <<<"$seen")" "high 2"
+kill "$agent_b" 2>/dev/null || true
+
+# A decoy whose modification time is moved again and again (a sync tool, or
+# anyone with `touch`) must not use up the device's allowance of reports: the
+# agent sends one report for it, and the attack that follows is still
+# reported and answered within seconds.
+# This device is also given a folder staff can write to (-decoy-dir, by its
+# real path); the second device above has only the default directory, which
+# is the agent's own account's alone.
+mkdir "$work/d" "$work/d-docs"
+token=$(call "$mgr" POST /enrolment-tokens | jq -r .token)
+"$work/agent" -gateway "http://127.0.0.1:$gw_port" -identity "$work/d/identity.json" -enrol-token "$token" \
+  -decoy-dir "$(cd "$work/d-docs" && pwd -P)" \
+  -interval 60s -decoy-interval 200ms > "$work/d.log" 2>&1 & agent_d=$!; pids+=($agent_d)
+decoy_d="$work/d/Clinic-Records/Passwords.txt"
+for _ in $(seq 1 50); do
+  [ -f "$decoy_d" ] && grep -q "checked in" "$work/d.log" && break
+  sleep 0.2
+done
+[ -f "$decoy_d" ] || fail "fourth agent placed no decoys: $(cat "$work/d.log")"
+device_d=$(jq -r .device_id "$work/d/identity.json")
+expect "the device says at check-in how many decoys it watches, and in how many folders staff can write to" \
+  "$(call "$mgr" GET /devices | jq -r --arg d "$device_d" '.devices[] | select(.id == $d) | [.facts["decoys.state"].text, .facts["decoys.watched"].text, .facts["decoys.staff_dirs"].text] | join(" ")')" "watching 6 1"
+grep -q "NO DECOY WHERE STAFF CAN WRITE" "$work/d.log" && fail "fourth agent says no decoy is where staff can write: $(cat "$work/d.log")"
+expect "a device with only the default decoy directory says that staff cannot trip a decoy there" \
+  "$(call "$mgr" GET /devices | jq -r --arg d "$device_b" '.devices[] | select(.id == $d) | .facts["decoys.staff_dirs"].text')" "0"
+grep -q "NO DECOY WHERE STAFF CAN WRITE" "$work/b.log" || fail "second agent did not say that no decoy is where staff can write: $(cat "$work/b.log")"
+for i in $(seq 1 35); do touch -d "@$((1700000000 + i * 1000))" "$decoy_d"; sleep 0.25; done
+sleep 1
+expect "35 touches of a decoy are one report, at low, and no isolate" \
+  "$(call "$mgr" GET "/alerts?deviceId=$device_d" | jq -r '[(.alerts | length), .alerts[0].severity, .alerts[0].reportCount, (.alerts[0].response.outcome // "none")] | join(" ")')" "1 low 1 none"
+head -c 300 /dev/urandom | base64 > "$decoy_d"
+for _ in $(seq 1 100); do
+  seen=$(call "$mgr" GET "/alerts?deviceId=$device_d")
+  [ "$(jq -r '.alerts[0].response.outcome // empty' <<<"$seen")" != "" ] && break
+  sleep 0.1
+done
+expect "the write that follows raises the same alert to high with a second report" \
+  "$(jq -r '[(.alerts | length), .alerts[0].severity, .alerts[0].reportCount] | join(" ")' <<<"$seen")" "1 high 2"
+# The second isolation in a clinic within the hour runs pending a manager's
+# confirmation; either way the command is queued.
+expect "and it is answered with an isolate for that device" \
+  "$(sql "select count(*) from commands where target_id = '$device_d' and action = 'device.isolate'")" 1
+grep -q "counted here and not sent" "$work/d.log" || fail "fourth agent did not keep the repeated touches to itself: $(cat "$work/d.log")"
+kill "$agent_d" 2>/dev/null || true
+
+# With the kill switch on, a touched decoy on another device is still
+# reported and recorded, and nothing is sent to that device.
+expect "manager turns the kill switch on" "$(call "$mgr" PUT /ai-kill-switch '{"on":true}' | jq -r .on)" true
+agent_c() { "$work/agent" -gateway "http://127.0.0.1:$gw_port" -identity "$work/c/identity.json" -once "$@" > "$work/c.log" 2>&1; }
+token=$(call "$mgr" POST /enrolment-tokens | jq -r .token)
+agent_c -enrol-token "$token" || fail "third agent enrolment: $(cat "$work/c.log")"
+device_c=$(jq -r .device_id "$work/c/identity.json")
+rm "$work/c/Clinic-Records/Passwords.txt"
+mv "$work/c/Clinic-Records/Insurance_Claims_Backup.csv" "$work/c/Clinic-Records/Insurance_Claims_Backup.csv.locked"
+sleep 6
+# This run finds what happened while the agent was not running, reports it,
+# waits a moment and checks in.
+agent_c || fail "third agent: $(cat "$work/c.log")"
+grep -q "0 new command" "$work/c.log" || fail "a command reached the third device with the kill switch on: $(cat "$work/c.log")"
+seen=$(call "$mgr" GET "/alerts?deviceId=$device_c")
+expect "two decoys gone at once is one alert at critical" \
+  "$(jq -r '[(.alerts | length), .alerts[0].severity, .alerts[0].reportCount] | join(" ")' <<<"$seen")" "1 critical 1"
+expect "the kill switch stops the isolate; the alert stays open and says why" \
+  "$(jq -r '[.alerts[0].status, .alerts[0].response.outcome, .alerts[0].response.reason] | join(" / ")' <<<"$seen")" \
+  "open / deny / kill switch is on: no automatic actions"
+expect "no command exists for the third device" "$(sql "select count(*) from commands where target_id = '$device_c'")" 0
+expect "decoy paths are in no audit entry" \
+  "$(sql "select count(*) from audit_log where detail::text ~ 'Clinic-Records|Patient_Export|Passwords|Insurance_Claims'")" 0
+grep -q "Clinic-Records\|Patient_Export\|Passwords\|Insurance_Claims" "$work/api.log" "$work/gateway.log" && fail "a decoy path was written to a service log"
+grep -q "Clinic-Records\|d-docs" "$work/b.log" "$work/c.log" "$work/d.log" && fail "a decoy path was written to an agent log"
+echo "ok   decoy paths are in no service log and no agent log"
 echo "smoke test passed"

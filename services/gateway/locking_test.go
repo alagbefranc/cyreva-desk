@@ -119,6 +119,10 @@ func (s *slowStore) OpenTicket(ctx context.Context, id, _, _, _ string) (gateway
 	return gateway.Ticket{ID: "t", Number: 1}, s.wait(ctx, s.devices[id].ClinicID)
 }
 
+func (s *slowStore) ReportAlert(ctx context.Context, id, _ string, _ gateway.Alert) (gateway.AlertReceipt, error) {
+	return gateway.AlertReceipt{}, s.wait(ctx, s.devices[id].ClinicID)
+}
+
 func newSlowStore(t *testing.T) (*slowStore, map[string]*agent.Identity) {
 	t.Helper()
 	s := &slowStore{devices: map[string]gateway.Device{}, release: make(chan struct{})}

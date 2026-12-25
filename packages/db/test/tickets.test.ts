@@ -839,7 +839,7 @@ describe("identities stored on tickets, messages and links", () => {
 });
 
 describe("privileges", () => {
-  it("the gateway role may call exactly its five functions and has no table access", async () => {
+  it("the gateway role may call exactly its six functions and has no table access", async () => {
     const r = await db.query<{ name: string; definer: boolean; app: boolean; pub: boolean }>(
       `select p.proname as name, p.prosecdef as definer,
               has_function_privilege('cyreva_app', p.oid, 'execute') as app,
@@ -855,6 +855,7 @@ describe("privileges", () => {
       "gateway_enrol",
       "gateway_enrol_clinic",
       "gateway_open_ticket",
+      "gateway_report_alert",
     ]);
     for (const f of r.rows) expect(f, f.name).toMatchObject({ definer: true, app: false, pub: false });
     for (const sql of [
@@ -864,6 +865,9 @@ describe("privileges", () => {
       "select * from ticket_counters",
       "insert into ticket_messages (clinic_id, ticket_id, author_kind, author_id, body) values (gen_random_uuid(), gen_random_uuid(), 'staff', 'x', 'b')",
       "select ticket_transition_allowed('open', 'resolved')",
+      "select * from alerts",
+      "select * from clinic_isolation_allowlists",
+      "select alert_transition_allowed('open', 'closed')",
     ]) {
       await db.query("begin; set local role cyreva_gateway");
       await expect(db.query(sql), sql).rejects.toThrow(/permission denied/);

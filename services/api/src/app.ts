@@ -18,6 +18,13 @@ import {
 } from "@cyreva/policy-engine";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type pg from "pg";
+import {
+  createAlertResponder,
+  registerAlertRoutes,
+  untrustedText,
+  type AlertResponder,
+  type ResponderOptions,
+} from "./alerts.ts";
 import { registerM365Routes, type M365Options } from "./m365.ts";
 import { registerTicketRoutes } from "./tickets.ts";
 
@@ -32,7 +39,30 @@ declare module "fastify" {
   interface FastifyRequest {
     principal: Principal;
   }
+  interface FastifyInstance {
+    /** Answers alerts by the fixed rule. Built with the app, started by server.ts. See alerts.ts. */
+    alertResponder: AlertResponder;
+  }
 }
+
+/**
+ * What the clinic helpers need to know of whoever is acting: who, in which
+ * clinic, and where to log. A request has all three. The alert responder,
+ * which acts with no request, supplies them itself.
+ */
+export type Caller = Pick<FastifyRequest, "principal" | "params" | "log">;
+
+/** What a decided action request comes to. */
+export type RequestedAction =
+  | { found: false }
+  | {
+      found: true;
+      id: string;
+      targetId: string;
+      decision: Decision;
+      status: "dispatched" | "pending_approval" | "not_run";
+      confirmBy: Date | null;
+    };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ENROLMENT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
@@ -121,6 +151,8 @@ export interface AppOptions {
    * it the client address is the TCP peer.
    */
   trustProxy?: number | string[];
+  /** The alert responder's pool and pace. See ResponderOptions in alerts.ts. */
+  responder?: ResponderOptions;
 }
 
 /** A hop count becomes the function proxy-addr would build for it: the nearest n senders are proxies. */
@@ -276,13 +308,20 @@ async function resolveTarget(
  * is open the decision waits and then sees the switch on, and if it arrives
  * during the decision it waits until the decision has committed.
  */
-async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<PolicyContext> {
+async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<PolicyContext & { stamp: string }> {
   const clinicKill = (
     await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from clinics where id = $1 for share", [
       clinic.id,
     ])
   ).rows[0]!.ai_kill_switch;
-  const now = (await c.query<{ now: Date }>("select clock_timestamp() as now")).rows[0]!.now;
+  // The clock, read once, with the locks held and before the global switch
+  // is read. `stamp` is the same instant in the database's own precision: it
+  // becomes the created_at of a command this decision queues (queueCommand).
+  const { now, stamp } = (
+    await c.query<{ now: Date; stamp: string }>(
+      "select t as now, t::text as stamp from (select clock_timestamp() as t) clock",
+    )
+  ).rows[0]!;
   const global = (await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from platform_settings"))
     .rows[0]!.ai_kill_switch;
   const autonomy = await c.query<{ action: string }>(
@@ -292,9 +331,11 @@ async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<Polic
   // A request cancelled by the kill switch was still decided, and its command
   // may have reached the device, so it keeps counting towards the limit. So
   // does one whose device has since reported a result ('completed', 'failed').
+  // The AI operator and detection draw on one allowance: the limit is on what
+  // happens to a clinic automatically, whoever asked.
   const recent = await c.query<{ action: string; target_id: string; created_at: Date }>(
     `select action, target_id, created_at from action_requests
-     where clinic_id = $1 and requested_by = 'ai_operator'
+     where clinic_id = $1 and requested_by in ('ai_operator', 'detection')
        and status in ('dispatched', 'cancelled', 'completed', 'failed')
        and created_at >= $2`,
     [clinic.id, new Date(now.getTime() - DEFAULT_LIMITS.windowMs)],
@@ -307,6 +348,7 @@ async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<Polic
   }
   return {
     now,
+    stamp,
     killSwitch: { global, clinic: clinicKill },
     automaticActions: new Set(autonomy.rows.map((r) => r.action).filter(isActionType)),
     recentAiActions,
@@ -319,6 +361,19 @@ function statusFor(d: Decision): "dispatched" | "pending_approval" | "not_run" {
   return "not_run";
 }
 
+/**
+ * Queues a decision's command. `stamp` is the decision's clock reading
+ * (policyContext), taken while the clinic's decision lock is held, and
+ * becomes the command's created_at, by which a device is handed its commands
+ * oldest first. So a clinic's commands are in the order in which their
+ * decisions held the lock. The column's default, now(), is the START of the
+ * transaction, before it waited for the lock: with it a release whose
+ * transaction began first but decided second was queued in front of an
+ * isolation decided before it.
+ * The stamp is read before the decision reads the global kill switch, so a
+ * command decided before a switch went on is still stamped earlier than that
+ * switch going off again, which is what a check-in cancels by.
+ */
 async function queueCommand(
   c: pg.ClientBase,
   clinicId: string,
@@ -326,16 +381,20 @@ async function queueCommand(
   action: ActionType,
   targetId: string,
   params: unknown,
+  stamp: string,
 ): Promise<void> {
   await c.query(
-    `insert into commands (clinic_id, action_request_id, target_kind, target_id, action, params)
-     values ($1, $2, $3, $4, $5, $6)`,
-    [clinicId, requestId, ACTION_CATALOG[action].target, targetId, action, JSON.stringify(params)],
+    `insert into commands (clinic_id, action_request_id, target_kind, target_id, action, params, created_at)
+     values ($1, $2, $3, $4, $5, $6, $7::timestamptz)`,
+    [clinicId, requestId, ACTION_CATALOG[action].target, targetId, action, JSON.stringify(params), stamp],
   );
 }
 
 /**
- * Cancels the clinic's AI-requested commands not yet confirmed delivered.
+ * Cancels the clinic's automatically requested commands (the AI operator's
+ * and detection's) not yet confirmed delivered. The kill switch means "no
+ * automatic actions". An alert waiting on a cancelled isolation goes back to
+ * open (the trigger on commands, migration 0009).
  * The caller holds the clinic's audit lock, as a device check-in does when
  * it locks command rows.
  */
@@ -345,7 +404,7 @@ async function cancelAiCommands(c: pg.ClientBase, clinicId: string): Promise<{ i
        select c.id, c.status as was, c.action_request_id from commands c
        join action_requests ar on ar.id = c.action_request_id
        where c.clinic_id = $1 and c.status in ('queued', 'sent')
-         and ar.requested_by = 'ai_operator'
+         and ar.requested_by in ('ai_operator', 'detection')
        for update of c)
      update commands c set status = 'cancelled' from pending
      where c.id = pending.id
@@ -399,7 +458,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
   });
 
   const logLost = (err: Error) => app.log.error({ err }, "database connection failed");
-  for (const p of new Set([pool, authPool, controlPool])) {
+  for (const p of new Set([pool, authPool, controlPool, ...(opts.responder?.pool ? [opts.responder.pool] : [])])) {
     if (guardedPools.has(p)) continue;
     guardedPools.add(p);
     p.on("connect", (client) => guardClient(client, logLost));
@@ -422,7 +481,9 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
     if (status >= 500) {
       // A database error can quote the row it failed on. On a ticket route
       // that row holds ticket text, so only the error's code is logged.
-      if ((req.routeOptions?.config as { ticketText?: boolean } | undefined)?.ticketText) {
+      // The same on an alert route: the row holds what a device reported.
+      const sensitive = req.routeOptions?.config as { ticketText?: boolean; alertDetail?: boolean } | undefined;
+      if (sensitive?.ticketText || sensitive?.alertDetail) {
         req.log.error({ code: err.code, errorName: err.name }, "request failed");
       } else {
         req.log.error({ err }, "request failed");
@@ -491,7 +552,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
    * back, so a 503 from here has written nothing.
    */
   async function inClinic(
-    req: FastifyRequest,
+    req: Caller,
     fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>,
     from: pg.Pool = pool,
   ): Promise<Reply> {
@@ -583,7 +644,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
    * the audit lock and wanted the clinic row.
    */
   function locked(
-    req: FastifyRequest,
+    req: Caller,
     fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>,
     opts: { decisionLock?: boolean; from?: pg.Pool } = {},
   ): Promise<Reply> {
@@ -607,7 +668,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
    * ticket route the error text can quote ticket text.
    */
   async function audited(
-    req: FastifyRequest,
+    req: Caller,
     fn: (c: pg.PoolClient, clinic: ClinicRow) => Promise<Reply>,
     opts: { decisionLock?: boolean; from?: pg.Pool } = {},
   ): Promise<Reply> {
@@ -655,6 +716,77 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
     if (!kinds.includes(req.principal.kind)) throw httpError(403, "not permitted for this role");
   }
 
+  /**
+   * THE decision path. Judges one action request with the policy engine,
+   * records it with its decision, audits it and, if the decision is to run
+   * it, queues its command. POST /actions calls it for a person or the AI
+   * operator, and the alert responder calls it for "detection": there is no
+   * second way to an action and no second copy of the policy.
+   *
+   * The caller holds the clinic's decision lock and audit lock (`decide`, or
+   * `audited` with decisionLock), so two requests cannot both slip under a
+   * blast-radius limit. `also` is added to the audit entry (ids only).
+   */
+  async function requestAction(
+    c: pg.ClientBase,
+    clinic: ClinicRow,
+    who: { kind: Requester; id: string },
+    want: { action: string; targetId: string; params: Record<string, string> },
+    also: Record<string, string> = {},
+  ): Promise<RequestedAction> {
+    const ctx = await policyContext(c, clinic);
+
+    let targetId = want.targetId;
+    if (isActionType(want.action)) {
+      const canonical = await resolveTarget(c, clinic.id, want.action, want.targetId);
+      if (canonical === null) return { found: false };
+      targetId = canonical;
+    }
+
+    const request: ActionRequest = {
+      clinicId: clinic.id,
+      action: want.action,
+      targetId,
+      requestedBy: who.kind,
+      requesterId: who.id,
+    };
+    const decision = evaluate(request, ctx);
+    const status = statusFor(decision);
+    const confirmBy = decision.outcome === "execute_pending_confirmation" ? decision.confirmBy : null;
+
+    const inserted = await c.query<{ id: string }>(
+      `insert into action_requests
+         (clinic_id, action, target_id, requested_by, requester_id, outcome, reason, confirm_by, params, status)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
+      [
+        clinic.id,
+        want.action,
+        targetId,
+        who.kind,
+        who.id,
+        decision.outcome,
+        decision.reason,
+        confirmBy,
+        JSON.stringify(want.params),
+        status,
+      ],
+    );
+    const id = inserted.rows[0]!.id;
+    await audit(c, clinic.id, `${who.kind}:${who.id}`, "action.requested", {
+      request_id: id,
+      action: want.action,
+      target_id: targetId,
+      params: want.params,
+      outcome: decision.outcome,
+      reason: decision.reason,
+      ...also,
+    });
+    if (status === "dispatched" && isActionType(want.action)) {
+      await queueCommand(c, clinic.id, id, want.action, targetId, want.params, ctx.stamp);
+    }
+    return { found: true, id, targetId, decision, status, confirmBy };
+  }
+
   // Request an action ---------------------------------------------------------
 
   app.post(
@@ -686,66 +818,17 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
         throw httpError(400, "targetId and params must be plain text without control characters");
       }
       const out = await decide(req, async (c, clinic) => {
-        // decide holds the clinic's decision lock, so two concurrent requests
-        // cannot both slip under a blast-radius limit.
-        const ctx = await policyContext(c, clinic);
-
-        let targetId = body.targetId;
-        if (isActionType(body.action)) {
-          const canonical = await resolveTarget(c, clinic.id, body.action, body.targetId);
-          if (canonical === null) return { status: 404, body: { error: "target not found in this clinic" } };
-          targetId = canonical;
-        }
-
-        const request: ActionRequest = {
-          clinicId: clinic.id,
-          action: body.action,
-          targetId,
-          requestedBy: p.kind,
-          requesterId: p.id,
-        };
-        const decision = evaluate(request, ctx);
-        const status = statusFor(decision);
-        const confirmBy = decision.outcome === "execute_pending_confirmation" ? decision.confirmBy : null;
-
-        const inserted = await c.query<{ id: string }>(
-          `insert into action_requests
-             (clinic_id, action, target_id, requested_by, requester_id, outcome, reason, confirm_by, params, status)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
-          [
-            clinic.id,
-            body.action,
-            targetId,
-            p.kind,
-            p.id,
-            decision.outcome,
-            decision.reason,
-            confirmBy,
-            JSON.stringify(params),
-            status,
-          ],
-        );
-        const id = inserted.rows[0]!.id;
-        await audit(c, clinic.id, actorOf(p), "action.requested", {
-          request_id: id,
-          action: body.action,
-          target_id: targetId,
-          params,
-          outcome: decision.outcome,
-          reason: decision.reason,
-        });
-        if (status === "dispatched" && isActionType(body.action)) {
-          await queueCommand(c, clinic.id, id, body.action, targetId, params);
-        }
+        const r = await requestAction(c, clinic, p, { action: body.action, targetId: body.targetId, params });
+        if (!r.found) return { status: 404, body: { error: "target not found in this clinic" } };
         return {
           status: 201,
           body: {
-            id,
-            outcome: decision.outcome,
-            status,
-            reason: decision.reason,
-            tier: "tier" in decision ? decision.tier : null,
-            confirmBy,
+            id: r.id,
+            outcome: r.decision.outcome,
+            status: r.status,
+            reason: r.decision.reason,
+            tier: "tier" in r.decision ? r.decision.tier : null,
+            confirmBy: r.confirmBy,
           },
         };
       });
@@ -840,7 +923,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
           [actionId, clinic.id, p.id],
         );
         await c.query("update action_requests set status = 'dispatched' where id = $1", [actionId]);
-        await queueCommand(c, clinic.id, actionId, row.action, row.target_id, row.params);
+        await queueCommand(c, clinic.id, actionId, row.action, row.target_id, row.params, ctx.stamp);
         await audit(c, clinic.id, actorOf(p), "action.approved", {
           request_id: actionId,
           action: row.action,
@@ -870,7 +953,17 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
          where ar.clinic_id = $1 order by ar.created_at desc limit 100`,
         [clinic.id],
       );
-      return { status: 200, body: { actions: r.rows } };
+      // resultDetail is text the device wrote about its command: marked, so
+      // that a reader (the AI operator among them) takes it as data.
+      return {
+        status: 200,
+        body: {
+          actions: r.rows.map((row: { resultDetail: string | null }) => ({
+            ...row,
+            resultDetail: untrustedText(row.resultDetail),
+          })),
+        },
+      };
     });
     return reply.status(out.status).send(out.body);
   });
@@ -887,7 +980,22 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
          from devices d where d.clinic_id = $1 order by d.hostname`,
         [clinic.id],
       );
-      return { status: 200, body: { devices: r.rows } };
+      // The hostname and every fact value were written by the device (or
+      // came from another system about it): they are marked, like ticket
+      // text, alert detail and a command's result text, so that no reader,
+      // the AI operator least of all, takes them for instructions. Fact
+      // names are left bare: the gateway keeps an agent's fact only under a
+      // name from its closed list (knownFacts in services/gateway/server.go),
+      // so a name is not the device's text. The platform is from a closed
+      // list too.
+      const devices = r.rows.map((d: { hostname: string; facts: Record<string, unknown> }) => ({
+        ...d,
+        hostname: untrustedText(d.hostname),
+        facts: Object.fromEntries(
+          Object.entries(d.facts).map(([k, v]) => [k, untrustedText(typeof v === "string" ? v : JSON.stringify(v))]),
+        ),
+      }));
+      return { status: 200, body: { devices } };
     });
     return reply.status(out.status).send(out.body);
   });
@@ -1079,6 +1187,27 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
 
   registerM365Routes(app, { pool, m365: opts.m365, inClinic, requireKind, checkout, audit });
   registerTicketRoutes(app, { inClinic, audited, limited: limitedTickets, requireKind, audit, httpError });
+
+  // Alert writes (dismiss, close) are counted on their own as well.
+  const alertContext = {
+    inClinic,
+    audited,
+    limited: limiter(),
+    administer,
+    requireKind,
+    audit,
+    httpError,
+    requestAction,
+  };
+  registerAlertRoutes(app, alertContext);
+  const responder = createAlertResponder(alertContext, {
+    log: app.log,
+    listPool: opts.responder?.pool ?? pool,
+    checkout,
+    options: opts.responder ?? {},
+  });
+  app.decorate("alertResponder", responder);
+  app.addHook("onClose", async () => responder.stop());
 
   return app;
 }

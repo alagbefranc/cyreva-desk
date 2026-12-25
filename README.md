@@ -10,11 +10,11 @@ manager. See the [design and plan](docs/plans/2026-12-24-cyreva-desk-design.md).
 |---|---|
 | `packages/policy-engine` | The fixed rule engine that decides whether any requested action may run: tiers, approvals, blast-radius limits, kill switch |
 | `packages/db` | Postgres schema, row-level security for tenant isolation, hash-chained audit log, migration runner, development bootstrap |
-| `services/api` | Core API: action requests judged by the policy engine, manager approval, command queue, device list, enrolment tokens, kill switch, autonomy grants, support tickets |
-| `services/gateway` | Agent gateway: device enrolment, signed check-ins and tickets opened from a clinic computer, backed by Postgres through a role with no table access (Go) |
+| `services/api` | Core API: action requests judged by the policy engine, manager approval, command queue, device list, enrolment tokens, kill switch, autonomy grants, support tickets, alerts and the responder that isolates a device whose decoy was touched |
+| `services/gateway` | Agent gateway: device enrolment, signed check-ins, tickets opened from a clinic computer and alerts a device reports, backed by Postgres through a role with no table access (Go) |
 | `packages/m365` | Microsoft Graph client for the Microsoft 365 connection: app-only tokens per tenant, paging, throttling, the read calls for sync and three account actions. Written without access to Microsoft's documentation and **never run against real Microsoft 365** |
 | `services/connector` | Worker that syncs each connected clinic's Microsoft 365 accounts and managed devices and carries out queued account commands, through a database role with no table access. Observe mode unless started with `--enforce` |
-| `agent` | Endpoint agent: enrol, store identity, check in, report inventory, carry out a closed list of commands and report each result, open a support ticket (Go; builds for Windows, macOS, Linux) |
+| `agent` | Endpoint agent: enrol, store identity, check in, report inventory, carry out a closed list of commands and report each result, open a support ticket, place and watch decoy files and report a touched one as an alert (Go; builds for Windows, macOS, Linux) |
 | `internal/protocol` | Wire types and request signing shared by agent and gateway |
 | `docs/adr` | Architecture decision records |
 
@@ -26,7 +26,10 @@ approval first. The device decides what to do with the command (simulate it,
 carry it out, or refuse it) and reports one final result at its following
 check-in. The result also acknowledges the command, and only then is it
 marked delivered. `GET /v1/clinics/<id>/actions` shows the result as
-`resultStatus` and `resultDetail`.
+`resultStatus` and `resultDetail`. The detail is the device's (or the
+connector's) own words about the result, so it is returned marked, as
+`{"untrusted": true, "text": "..."}`, or `null` when there is none: text to
+show, never an instruction.
 
 Account actions (`account.lock`, `account.unlock`,
 `account.revoke_sessions`) take the same path up to the queue, but their
@@ -53,7 +56,12 @@ account commands `command.sent`, `command.started`, `command.result`,
 once, when migration 0007 is applied, `command.cancelled_by_migration`. For tickets: `ticket.opened`,
 `ticket.message`, `ticket.status_changed`, `ticket.updated`,
 `ticket.assigned` and `ticket.linked`, with ids and sizes and never the
-ticket's text.
+ticket's text. For alerts: `alert.reported`, `alert.response`,
+`alert.response_result`, `alert.dismissed`, `alert.closed` and
+`isolation_allowlist.changed`, with ids, kind, severity, outcome and counts
+and never what the device wrote in the alert. For the same reason the
+`command.result` entry of an isolation that detection requested holds the
+size of the device's result text (`detail_bytes`) and not the text.
 
 Not built yet: `device.wipe` and `device.patch` on the agent (it refuses
 both); the Windows helper that locks the user's session; commands signed by
@@ -63,7 +71,10 @@ access control on the agent's key file
 on Windows (see below);
 tier 2 actions do not yet lapse when unconfirmed; human sign-in (API callers
 use bearer tokens); the web apps, AI operator, integrations other than
-Microsoft 365, detections and cloud infrastructure. For tickets: email
+Microsoft 365, detections other than decoy files (which notice a decoy
+being changed, deleted, renamed or replaced, and **not** one being read or
+copied; see [ADR 0009](docs/adr/0009-alerts-and-decoys.md)) and cloud
+infrastructure. For tickets: email
 intake, the tray UI, attachments, SLA timers and alerts, the knowledge base,
 notifications, and replies from staff at a clinic computer; the full list is
 in [ADR 0008](docs/adr/0008-support-tickets.md). For Microsoft
@@ -102,7 +113,20 @@ adds an internal note, the manager is shown the reply and not the note, and
 the ticket is resolved; the test checks that none of the ticket's text is in
 the audit log or the service logs. Last, it queues an account lock and
 runs the connector once: no clinic is connected to Microsoft 365, so the
-connector refuses the command and makes no network request.
+connector refuses the command and makes no network request. Then the
+decoys: a second device runs the agent the way a service does, one of its
+decoy files is overwritten, and the test follows the alert, the isolate
+requested by `detection:decoy`, its delivery within seconds and the
+`simulated` result, after which the alert is `open` again and not
+`contained`. A technician then releases that device, and the next decoy
+overwritten on it is a new alert with a second isolate, and a further
+change to the decoy that was already changed is reported as well. A further
+device has one decoy's modification time moved 35
+times and the decoy then overwritten: one `low` report for the touches, and
+the overwrite still raises that alert to `high` and gets its isolate. Last,
+with the kill switch on, two decoys of a third device are
+deleted and renamed: one alert at `critical`, marked with why nothing was
+done, and no command for that device.
 
 The agent's tests include one that loads the isolation rules with the real
 `nft` inside a throwaway network namespace. It needs Linux, root, `nft` and
@@ -212,9 +236,12 @@ curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
 #    has to come back within 5 minutes, in that same browser, in the query
 #    string. Only then are they shown the clinic and provider again and a
 #    one-time code (XXXX-XXXX). Still "unverified". An answer presented by
-#    any other browser, as a form post, or with the state repeated is used
-#    up and shows a failure page that says not to send its address to
-#    anyone; one in the fragment is used up if the page's script runs.
+#    any other browser, as a form post, or in a request that names more
+#    than one state (every state it names, wherever it stands) is used up
+#    and shows a failure page that says not to send its address to anyone;
+#    one in the fragment is used up if the page's script runs. A request
+#    too large to be read (an address over 16 KB, a form over 64 KB) is
+#    refused unread and uses nothing up.
 curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
   http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/verify
 
@@ -381,9 +408,48 @@ Rules:
   database at a time; at most four waiting or running requests per device;
   an enrolment whose token is unknown, expired or used is refused before it
   waits for anything; and one source address may make 30 enrolment requests
-  a minute; beyond that a request is answered 429 unless its token is a
-  live one (looked up two at a time), so callers who share an address
-  cannot stop each other enrolling. Behind a reverse proxy every caller
+  a minute. Beyond that a request is answered 429 unless it is a complete,
+  signed enrolment whose token is a live one: its body must arrive within
+  two seconds, an unsigned or malformed request is refused without the
+  database being asked, and the tokens of the rest are looked up up to 64
+  to a database round trip, on two connections (a quarter of the pool if
+  that is more). A signed request can be sent again without signing it
+  again, so what is counted is the question (this token with this key), not
+  the request: copies of one request share one look-up, a question just
+  answered "not a live token" is answered the same from memory for 30
+  seconds (the last 65,536 such questions are remembered), one token
+  holds at most four of the 1,024 places in the queue, and one source
+  address (an IPv6 /64) at most 128 of them, waiting or being asked. A
+  flood from one address therefore takes no place from **another** address,
+  and a replay does not stop the callers behind the **same** address
+  enrolling. Single 16-second runs with the real gateway on Postgres 20 ms
+  away, 2,000 connections from one 4-core machine that also ran the
+  gateway (examples, not safe rates; ADR 0008 has the tables): with a flood
+  from one address that signs a new request for every send (22,800 a
+  second), six of six enrolments with live tokens from another address
+  were served, in 342 to 814 ms; before the share per address, three of
+  six. With one signed request replayed (95,700 a second), or 5,000
+  different ones in turn, eight of eight from the flood's own address were
+  served. **What is not stopped, and blocks a pilot:** a sender that signs
+  a new request with a made-up token for every send (one core, about 9,000
+  a second, no preparation) shuts out real enrolments from **its own**
+  address that are over the 30 a minute: 9 of 9 were served at 2,000 and
+  4,000 such requests a second, 6 of 9 at 6,000, 3 of 9 at 9,000 and 1 of
+  9 at 22,800. The others got a 429: within a millisecond or two with the
+  flood held to 9,000 a second, after 27 to 180 ms in two review runs with
+  the flood not held (they are answered at once, too, with the database
+  unreachable). An enrolment from another address is served but slower
+  under the flood (342 to 814 ms above; 66 to 112 ms without a flood in a
+  review run). Eight addresses flooding at once fill the queue
+  for every address. **For IPv6 an "address" is a /64, and eight /64s fit
+  inside one ordinary subscriber allocation (a /56 is 256 of them):** in a
+  review run a flood through nine /64s of one /56 had three of six
+  over-limit enrolments from an unrelated address answered 429. So the
+  protection between addresses holds against one IPv4 address or one /64,
+  not against one IPv6 customer. Closing both needs enrolment tokens the
+  gateway can check without the database, which are not built (ADR 0008,
+  "Before a pilot").
+  Behind a reverse proxy every caller
   shares one address until the proxy is named, and the gateway logs a
   warning at start when it is not. The address is the connection's unless
   `GATEWAY_TRUSTED_PROXIES` (a comma-separated list of proxy addresses or
@@ -400,14 +466,294 @@ Rules:
 Nobody is notified of a ticket or a reply yet, and nothing answers tickets:
 the AI operator is not built.
 
+### Alerts and decoys
+
+The first defence layer: the agent places decoy files and reports when one
+is changed, deleted, renamed or replaced, and the platform isolates that
+device, keeping the clinic's care-safe allow-list reachable. What is built,
+what is true about it and what is not are in
+[ADR 0009](docs/adr/0009-alerts-and-decoys.md). **A decoy being read or
+copied is not noticed**: the agent compares each file with what it wrote
+every two seconds, which shows what was done to a file and not who opened
+it. It catches ransomware encrypting or renaming files; it does not catch
+someone quietly taking a copy.
+
+```sh
+A=http://127.0.0.1:8080/v1/clinics/$CLINIC_ID
+
+# once per clinic, by a technician or manager: what an isolated computer may
+# still reach (the EHR, the phone system). Without a list on record no
+# automatic isolation is requested for the clinic.
+curl -X PUT $A/isolation-allow-list -H "authorization: Bearer $TECH_TOKEN" \
+  -H 'content-type: application/json' -d '{"allow":["ehr.example.test","10.20.0.0/16"]}'
+# by a technician: let device.isolate run automatically for this clinic.
+# Without it the response is decided and recorded, and nothing runs (shadow mode).
+curl -X PUT $A/autonomy/device.isolate -H "authorization: Bearer $TECH_TOKEN" \
+  -H 'content-type: application/json' -d '{"granted":true}'
+
+# list and read (manager, technician, AI operator)
+curl "$A/alerts?status=open" -H "authorization: Bearer $MANAGER_TOKEN"
+curl $A/alerts/$ALERT_ID -H "authorization: Bearer $MANAGER_TOKEN"
+# dismiss or close with a reason (manager or technician, not the AI operator)
+curl -X POST $A/alerts/$ALERT_ID/dismiss -H "authorization: Bearer $MANAGER_TOKEN" \
+  -H 'content-type: application/json' -d '{"reason":"Opened by mistake; checked with the front desk."}'
+```
+
+- A device reports with a signed `POST /v1/alerts` to the gateway: kind
+  (`decoy.touched`), severity, a dedup key and a small detail with a closed
+  list of fields. The alert is recorded for the device that signed it; there
+  is no way to name another. The same key again within an hour raises a
+  counter instead of making a new alert, except on a contained alert whose
+  device has been released or is about to be: then it is a new alert.
+  Text in the detail is one line of visible text: control characters,
+  direction marks and overrides, invisible characters and U+FFFD are
+  refused (the list is in ADR 0009).
+- A device has two allowances an hour. Reports at `high` or `critical` that
+  make a new alert or raise an alert's severity draw on the urgent one, 10 by
+  default (`platform_settings.agent_urgent_alerts_per_hour`). Every other
+  report, repeats included, draws on the general one, 30 by default
+  (`agent_alerts_per_hour`). Thirty reports that lead to nothing therefore
+  do not hold back the one that should isolate the device. An urgent report
+  takes a general place when its own allowance is used up, so a device makes
+  at most 40 accepted reports an hour.
+- One fixed rule: `decoy.touched` at `high` or `critical` leads to a
+  `device.isolate` request for that device, made as `detection:decoy`.
+  Lower severities are recorded and wait for a person.
+- That request goes through the same decision as every other action.
+  Detection counts as automatic, like the AI operator: the clinic or global
+  **kill switch stops it** and withdraws its undelivered commands; without
+  an autonomy grant it is in shadow mode; it shares the blast radius of five
+  devices a clinic an hour. When the response is held back the alert stays
+  `open` and says why (`response.outcome`, `response.reason`).
+- When it runs, the alert is `responding`, and `contained` once the device
+  reports the isolation as succeeded. An agent in observe mode reports
+  `simulated`: the alert goes back to `open` with `response.result:
+  "simulated"` and is not called contained.
+- While a device's isolation is under way or in place, its further alerts
+  join it: no second request, and an alert that joins an isolation already
+  done is `contained` at once. An alert joins only an isolation that will
+  stay in place. If a release of the device is queued or with the device,
+  the alert gets a fresh isolate request instead, decided like any other,
+  and the device receives it after the release.
+- `contained` records that the device reported an isolation done. It does
+  not say the device is isolated now: a person may release it afterwards.
+  Each alert is returned with `deviceIsolated`, the platform's isolation
+  flag for its device as it is at the time of reading.
+- A device whose isolation did not hold (it reported `failed`, `refused` or
+  `simulated`, the last being every agent in observe mode) gets a new
+  isolate request for each new alert it raises: one request per alert, not
+  one per device. One response per alert however many API processes run the
+  responder.
+- The alert's `detail`, `lastDetail` (what the latest repeat of the alert
+  said, `null` when it was reported once; the reports in between are only
+  counted) and `dedupKey` are returned marked
+  `"untrusted": true`: a compromised device writes them. Nothing reads them
+  to decide anything, and they are never written to a log or the audit log.
+  The linked action's `resultDetail` is the device's text too and is marked
+  the same way. So are a device's `hostname` and the value of each of its
+  `facts` in `GET /devices`
+  (`"hostname": {"untrusted": true, "text": "..."}`,
+  `"facts": {"os.version": {"untrusted": true, "text": "..."}}`), for every
+  caller: the device chose them, and the AI operator reads that list. The
+  fact names are not the device's choice: the gateway keeps a fact only
+  under one of the eleven names the agent sends and drops any other (ADR
+  0009).
+- Dismissing or closing an alert does not release a device. Releasing is
+  `device.release`, requested by a person.
+- The responder runs inside the API process, about once a second.
+  `ALERT_RESPONDER=off` turns it off for a process.
+
+Nobody is notified of an alert or an isolation yet.
+
+On the device:
+
+```sh
+# decoys are on by default, in observe mode too (reporting changes nothing).
+# -decoy-dir adds a directory on this computer's own disk: a touch there can
+# get this computer isolated. -decoy-shared-dir adds a folder other computers
+# can write to (a network share): a touch there is recorded at medium and
+# isolates nobody, because it may have been done from another computer.
+# Seven directories at most over both flags (an eighth is an error and the
+# agent does not start); give each directory's real path, not a symbolic
+# link or a path that goes through one;
+# -decoy-interval sets how often the files are looked at (default 2s);
+# -no-decoys turns them off
+cyreva-agent -decoy-dir /home/frontdesk/Documents -decoy-shared-dir /srv/clinic/shared
+# delete the decoys (only files still exactly as the agent wrote them) and
+# place none until told otherwise; safe while the agent runs. Run it as the
+# account the agent runs as
+cyreva-agent decoys remove
+cyreva-agent decoys plant
+```
+
+- Three decoys per directory: `Patient_Export.csv`, `Passwords.txt` and
+  `Insurance_Claims_Backup.csv`. Each is a few hundred bytes of random hex
+  made on the machine under a first line that says it is a Cyreva Desk
+  security decoy holding no real data. No names, no dates, no working
+  password.
+- Beside them the agent makes one empty directory, `.cyreva-decoys-` and
+  16 hex digits. It is how the agent knows the directory again; leave it.
+  The agent looks for it at every look: if it is removed while a decoy is
+  still as placed, a new one is made at once and the removal is reported at
+  `low` (`decoy` `marker`), once per incident; the log says so the first
+  time in an incident and then at every hundredth.
+- By default they go into `Clinic-Records` next to the identity file. **The
+  agent makes that directory for its own account only (mode 0700, decoys
+  0600, on macOS and Linux), so by default only something running with the
+  agent's rights or more can trip the decoys.** That is on purpose: nobody
+  chose that place, and a computer should not be isolated over it by any
+  local account. **A default installation is therefore not armed against
+  ransomware running as a member of staff**: it watches three decoys that
+  such a program cannot touch. To catch it, give the directories staff can
+  write to with `-decoy-dir`. Until then the agent logs `*** NO DECOY WHERE
+  STAFF CAN WRITE ...` at every start and reports the fact
+  `decoys.staff_dirs` 0 (below). On Windows the mode means nothing and the
+  directory has whatever access the one above it gives.
+- **`-decoy-dir` is for this computer's own storage only.** On a folder
+  several computers can write to, whichever of them changes the decoys gets
+  the computer that watches them isolated, not itself. Give such a folder
+  with `-decoy-shared-dir`: its touches are reported at `medium` with
+  `shared:` before the decoy's name, recorded, and nobody is isolated
+  automatically. On Linux a `-decoy-dir` on a network filesystem (NFS,
+  SMB/CIFS and others, by `statfs`) is treated as shared whatever the flag,
+  and the log says so; that also holds when the agent starts before the
+  share is mounted, as long as a decoy there is still watched (the answer
+  for the empty mount point then does not make a directory already known
+  as shared a local one, and the filesystem is asked again when the
+  directory is back). Known limit: at a first start before the mount, or
+  when every decoy of the share was already reported as changed, the agent
+  takes the empty mount point for a local folder and places decoys in it;
+  once the share is mounted over them it is reported as gone at `medium`,
+  nobody is isolated, and the share itself has no decoy
+  (`decoys.dirs_unusable` 1) until someone sets it right; see the ADR.
+  **On Windows and macOS, and for FUSE mounts on
+  Linux, the agent cannot tell and takes your word.** Only one computer
+  watches a shared folder: a second agent finds the names taken and watches
+  nothing there.
+- **A `-decoy-dir` or `-decoy-shared-dir` that is a symbolic link, or is
+  reached through one, is refused**, because whoever owns the link would decide where the agent,
+  which may be root, creates files. In the example above `frontdesk` owns
+  `/home/frontdesk`: if `Documents` there is a link, no decoys are placed
+  through it. For an agent running as root, every directory above a
+  `-decoy-dir` must belong to root or to the owner of the `-decoy-dir`
+  (macOS and Linux). A refused or missing directory is logged by its number,
+  tried again every 30 seconds, and counted at check-in; the agent runs on
+  with the others. On Windows only the link check exists and it has not been
+  run there.
+- On macOS and Linux the agent makes the decoys in a `-decoy-dir` or
+  `-decoy-shared-dir` writable by everyone, on purpose, and an agent running
+  as root hands a decoy in another account's
+  directory to that account, so no root-owned file that everyone can write
+  to is left there. On Windows the directory's ACL decides who can write to
+  a decoy; the agent does not set it.
+- The agent never writes to a path that exists. A file with a decoy's name
+  that it did not create is left alone, not watched and not removed.
+- A change of content, a deletion, a rename or something else in the decoy's
+  place is reported as `decoy.touched` at `high`; two or more decoys in one
+  look make it `critical` (in a `-decoy-shared-dir`: always `medium`). So is
+  a single decoy that can no longer be read: at once if its size, inode or
+  owner is not the recorded one, after three looks otherwise. Changes within
+  45 minutes, or until the device is released, share one dedup key, so one
+  incident is one alert. The alert carries the decoy's name, its path and the
+  operation, and nothing about the program or the user: the agent cannot
+  know them.
+- A decoy directory that is gone as a whole (deleted, renamed, its drive
+  unplugged, its share dropped or unmounted) or that the agent can no longer
+  look into (its permissions tightened, a share answering every file with an
+  error: every decoy in it failing in one look) is one report at `medium`
+  with operation `other`, not its decoys deleted or touched, and isolates
+  nothing. Its decoys are looked at again when it is back. Missing decoys
+  are taken for deleted only where the agent's marker directory, an intact
+  decoy or a renamed one shows the directory is the one it planted in, so
+  another drive or an empty filesystem mounted at the same place is "gone"
+  too. If what is at the path holds other files under the decoys' names and
+  nothing shows it is the same directory, that is said once more, at
+  `medium` with operation `write` for `directory`. Emptying a directory
+  completely between two looks, marker included, is therefore `medium` too,
+  the same as removing the whole directory, and isolates nothing; see the
+  ADR for this and one more way to stay below `high` that needs the rights
+  of the decoys' owner.
+- A modification time that moved while the content stayed is `low`. A
+  difference under two seconds, or of a whole number of hours up to a day,
+  is not reported at all (filesystems that round or keep local time).
+- **Repeats are not sent.** For one incident the agent sends the first
+  report and each report that raises the severity; until it has sent six,
+  also reports at `high` or `critical` that raise nothing and, once each,
+  the kinds of report below `high` (there are seven). That is eight reports
+  at most: six, and then a rise to `high` and a rise to `critical`.
+  Every other change is counted in its own file only. Touching a decoy over and over is one `low`
+  report, and does not use up the 30 reports an hour the gateway allows.
+  The alert's `reportCount` counts reports, not changes.
+- A report waits in the agent's decoy file until the gateway has accepted
+  it, over restarts, and is retried after 2 seconds, doubling to 5 minutes,
+  or after the gateway's `Retry-After`. Each report has its own pause. A
+  report at `high` or `critical` is sent before the others, at once when it
+  arises: if a lower report is with the gateway at that moment, answered or
+  not, its request is ended and it is sent again afterwards. It never waits
+  longer than 30 seconds between tries. (One request is open at a time: a
+  second urgent report waits while the first is with a gateway that does
+  not answer, up to the client's 30 seconds.)
+- The decoys are looked at on their own schedule: a check-in or a report
+  that the gateway does not answer does not delay the next look.
+- **The agent never isolates itself.** After the gateway has accepted an
+  alert it checks in about three seconds later (not sooner than six seconds
+  after its last check-in) and then every six seconds for half a minute, so
+  the platform's isolate command, if there is one, arrives within seconds.
+  In observe mode that command is simulated like any other.
+- A changed decoy is no longer watched and is never overwritten. After a
+  restart the agent places a new one only where the path is free.
+- **When the device is released** (the agent carries out `device.release`,
+  or simulates it in observe mode) the incident ends and the decoys are
+  armed again: the next change is a new alert under a new key, deleted
+  decoys are placed again, and a changed file still at a decoy's path is
+  watched as it is now, so changing it further is reported at `high`.
+  Deleting such a file, or renaming it in its folder to keep it, is
+  `medium`: that is what clearing up looks like. The agent then places a
+  new decoy at the freed path. Without this a released device that was
+  still under attack reported nothing more for up to 45 minutes.
+- **Restoring a folder from a backup** puts the decoys back as they were
+  when the backup was made, over the ones the agent watches. Content that
+  is exactly what the agent writes for that decoy is taken as the decoy
+  again and reported once at `low`, not as a touch (it used to isolate the
+  computer that had just been released). **That holds only for a restore
+  that writes over the decoys. A restore that empties the folder first
+  deletes the decoys the agent placed at the release: that is `critical`
+  again, and with autonomy granted the computer is isolated a second
+  time.** The agent cannot tell a technician deleting files from
+  ransomware doing it. So run `cyreva-agent decoys remove` before a
+  restore and `cyreva-agent decoys plant` after it: that avoids the second
+  isolation, and the `low` report as well. If the backup holds the three
+  decoy files, delete them from the restored folder before `decoys plant`:
+  a file with a decoy's name that is there when the agent plants is left
+  alone and not watched, and that folder then has no decoy. A
+  restore that replaces the whole folder with a new one is reported at
+  `medium` as a directory holding other files, unless the backup carries
+  the agent's current marker directory; see the ADR.
+- Every check-in says whether the device has decoys: the facts
+  `decoys.state` (`watching`, `none`, `removed`, `off`, `failed`),
+  `decoys.watched` (decoys in place, and changed files watched again since
+  a release), `decoys.dirs_unusable` and `decoys.staff_dirs` (directories
+  other than the default one with a watched decoy on record: the ones named
+  with `-decoy-dir` or `-decoy-shared-dir`, and also a directory named in
+  an earlier run and no longer named, while its decoys are still on record
+  and watched), listed with the device in
+  `GET /devices`. A device with `decoys.watched` 0 has no tripwire, and one
+  with `decoys.staff_dirs` 0 has none that ransomware running as a member
+  of staff can trip; the agent's log says so too (`*** NO DECOY IS WATCHED
+  ...`, `*** NO DECOY WHERE STAFF CAN WRITE ...`). Nothing on the platform
+  warns about either yet.
+
 ### Agent files
 
-The agent keeps two files, by default in the directory it is started from:
+The agent keeps these, by default in the directory it is started from:
 
 | File | Contents |
 |---|---|
 | `cyreva-identity.json` (`-identity`) | Device ID and the device's private key. Mode 0600; on macOS and Linux the agent refuses to use it if other users can read it. |
 | `cyreva-identity.inbox.json` | Next to the identity file, named after it. Command IDs still to be acknowledged and IDs already seen; commands received and not yet run (with their parameters); commands started; results the gateway has not accepted yet. Mode 0600, written atomically. No secrets. |
+| `cyreva-identity.decoys.json` | Next to the identity file. For each decoy the agent placed: its path, SHA-256, size, modification time, inode and owner (macOS, Linux) and whether it is watched; the decoy directories with their filesystem and inode numbers, the name of the marker directory in each, whether each is shared and whether each is gone; the directory the agent made; the current dedup key with the highest severity reported under it, how many reports were queued and how many changes were only counted; alerts the gateway has not accepted yet (with the decoy's path). Mode 0600, written atomically. No secrets. Not written with `-no-decoys`. |
+| `cyreva-identity.decoys.removed` | Written by `cyreva-agent decoys remove`, deleted by `decoys plant`. While it exists no decoys are placed or watched. Anyone who can create it can switch the decoys off, which is one more reason the directory must be the service account's alone. |
+| `Clinic-Records/` | The default decoy directory with its three decoys and the marker directory. Made by the agent with mode 0700, the decoys 0600 (macOS, Linux). |
 
 Because of the inbox file, an agent run with `-once` reports at its next run
 the results of what the previous run received, and does not take a re-sent
@@ -418,6 +764,22 @@ If the inbox file exists but cannot be read, the agent refuses to start. A
 corrupt inbox file is logged and replaced. That also loses the record of
 which commands were already run: the gateway hands commands without a
 result over again after its lease, and the agent then treats them as new.
+
+If the decoy file exists but cannot be read, the agent runs without decoys,
+says so in its log (`*** NO DECOYS ...`) and reports `decoys.state`
+`failed` at check-in. A corrupt one is logged and replaced, and alerts that
+were waiting in it are lost. Decoys in the default directory that are still
+exactly what the agent writes are then watched again; decoys in a
+`-decoy-dir` are nobody's after that, so they stay where they are,
+unwatched, until someone deletes them by hand.
+
+`decoys remove` does not take the decoy file's word for what a decoy is: it
+deletes only files that have one of the three names, in the default
+directory or one the agent recorded, with the recorded content and the
+shape the agent writes (and the agent's empty marker directory in each),
+and says how many records it ignored. Whoever can
+write the decoy file can still point it at such a file elsewhere, so run
+the command as the agent's own account.
 
 ### What the agent does with a command
 

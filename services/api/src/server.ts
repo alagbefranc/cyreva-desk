@@ -21,7 +21,12 @@ const authPool = new pg.Pool({ ...poolOptions, max: 3 });
 // while one clinic is stuck. Two stuck clinics fill it, and a third clinic's
 // kill switch then waits for a lock timeout (seconds, measured 2 to 4).
 const controlPool = new pg.Pool({ ...poolOptions, max: 4 });
-const pools = [pool, authPool, controlPool];
+// The alert responder's own connections: one to read which clinics have an
+// alert waiting and one for each of the four clinics it answers at a time.
+// Apart from the handler pool, so a burst of requests cannot delay a response
+// and a clinic whose response is stuck takes no handler connection.
+const responderPool = new pg.Pool({ ...poolOptions, max: 5 });
+const pools = [pool, authPool, controlPool, responderPool];
 
 /**
  * The Microsoft 365 connection is optional. With no M365_ variable set the
@@ -93,6 +98,7 @@ const app = buildApp(pool, {
   logger: requestLogOptions,
   ...(m365 ? { m365 } : {}),
   ...(trustProxy !== undefined ? { trustProxy } : {}),
+  responder: { pool: responderPool, maxClinics: 4 },
 });
 
 const proxyWarning = trustProxyWarning(m365?.redirectUri, trustProxy);
@@ -134,3 +140,12 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 
 const port = Number(process.env.PORT ?? 8080);
 await app.listen({ host: process.env.HOST ?? "127.0.0.1", port });
+
+// Answers alerts by the fixed rule, about once a second (alerts.ts). Every
+// API process runs one; an alert is still answered once (see createAlertResponder).
+// ALERT_RESPONDER=off leaves it to the other processes.
+if (process.env.ALERT_RESPONDER === "off") {
+  app.log.warn("ALERT_RESPONDER=off: this process does not answer alerts");
+} else {
+  app.alertResponder.start();
+}

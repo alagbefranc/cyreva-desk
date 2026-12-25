@@ -375,12 +375,207 @@ Consequences:
 - Enrolment needs no credential to try, so two things stand in front of the
   per-clinic wait. First, a limit per source address: 30 enrolment requests
   a minute (the allowance comes back evenly; IPv6 is counted by /64), then
-  429 with `Retry-After`. A request beyond the limit is still looked at,
-  two at a time and for at most two seconds each: if its token is a live
-  one it goes ahead, anything else is the 429. Callers behind one address
-  (a reverse proxy that is not named below, a shared office address)
-  therefore cannot stop each other enrolling; what a flood costs is one
-  token read per request in that lane of two. The gateway logs a warning at
+  429 with `Retry-After`. A request beyond the limit is not turned away
+  unread, because callers behind one address (a reverse proxy that is not
+  named below, a shared office address) must not be able to stop each other
+  enrolling: it goes ahead if it is a complete, signed enrolment whose
+  token is a live one, and anything else is the same 429, with the same
+  body and `Retry-After` (an over-size body is still 413). What bounds
+  that, in the order a request meets it (`services/gateway/enrol_lane.go`):
+  - **The body** (at most 64 KB) must arrive within two seconds in all,
+    not within the server's 30-second read timeout; a sender that stalls or
+    trickles is answered 429 and its connection closed. Nothing is held
+    while the body is read except that connection and its goroutine.
+    (Before, a place for the look-up was taken first and kept for the 30
+    seconds, so two stalled connections had every real enrolment from that
+    address answered 429.)
+  - **No database for a request that cannot be an enrolment.** The JSON,
+    the key, the hostname and platform, the shape of the token (`enr_` and
+    32 characters of the base64url alphabet, which covers what the API and
+    the development store issue) and the proof-of-possession signature are
+    checked in memory first. Only a request signed with the key it enrols
+    has its token looked up, so an unsigned caller learns nothing about a
+    token. (Before, an unsigned request with a live token got "401 not
+    signed" and one with a made-up token 429.)
+  - **A question asked once.** The signature covers the request and a
+    timestamp and carries no nonce, so one signed request is accepted again
+    and again for as long as its timestamp is good, up to ten minutes
+    (five either side of the gateway's clock): a sender does not have to sign each request of a flood. So what
+    the lane counts is the question, a token with the key that asks with
+    it (the answer depends on both: a used token is live for the key that
+    used it), not the request:
+    - requests asking the same question while it waits or is being asked
+      share one queue entry and one look-up, and all get its answer;
+    - a question answered "not a live token" is remembered for 30 seconds
+      and answered the same from memory, before the signature is checked
+      again: no place, no database, and the same 429 as every refusal, so
+      the memory tells an unsigned caller nothing. At most 65,536 questions
+      are remembered (about 5 MB), the oldest forgotten first. Only a
+      refusal is remembered: "live" can stop being true, and a look-up that
+      failed says nothing. A refusal cannot turn into "live" within the 30
+      seconds unless the token is issued in that time, and tokens are
+      random;
+    - one token holds at most four entries at a time, one per key asking
+      with it; a fifth key with the same token is answered 429 at once.
+      Whoever holds a live token can thereby have its real owner answered
+      429, and can as well enrol with it. There is no share per connection
+      because there is nothing to share out: the gateway speaks HTTP/1.1,
+      one request at a time on a connection, so a connection has one
+      question waiting at most;
+    - one source address holds at most 128 entries at a time, waiting or
+      being asked (`overPerSource`: what the default two look-ups carry in
+      one round trip, an eighth of the queue; an IPv6 source is its /64, as
+      for the limit). The entry belongs to the address that asked the
+      question first. A new question from an address whose share is full is
+      answered 429 at once. So a flood from one address takes no place from
+      another address: the other's question is queued behind at most the
+      shares of the addresses ahead of it. (Before, the lane was one queue
+      for every address: a flood of never-repeated requests from 127.0.0.1
+      had three of six enrolments from 127.0.0.2, itself over its limit,
+      answered 429.) It does **not** protect callers behind the flooding
+      address itself, who share its 128 places; see the known limits. Eight
+      addresses flooding at once still fill the queue, as many addresses
+      defeat the limit itself (below); for IPv6 that is eight /64s, which
+      one subscriber has.
+
+    (Before, every copy of a replayed request took its own place in the
+    queue and its own look-up: 2,000 connections replaying one request
+    filled the 1,024 places and 7 of 8 real enrolments from that address
+    got 429.)
+  - **The look-up.** Questions wait in arrival order in a queue of at most
+    1,024; up to 64 look-ups travel in one statement
+    (`gateway_enrol_clinic` over an array, a read that takes no lock), and
+    at most two such statements run at a time, a quarter of the pool if
+    that is more (`Limits.OverLimitLookups`; `cmd/gateway/main.go` sets it
+    from the pool size). A place is held only for that statement, which
+    ends by itself after two seconds; a request waits two seconds at most
+    for its answer and is otherwise answered 429, as is one whose question
+    is new and arrives while 1,024 are waiting or while its address has its
+    128. A request with a live token
+    then enrols with no second look-up.
+
+  So the look-ups keep up with 2 x 64 / (database round trip) **different**
+  questions a second: about 6,400 with the database 20 ms away, more when
+  it is nearer. Below that, a made-up token costs its sender's flood one
+  429 and costs a real enrolment one or two round trips of waiting.
+  Measured with the real gateway binary on Postgres, through a relay adding
+  10 ms each way, on one 4-core machine that also ran the gateway and the
+  flood, the allowance used up, 2,000 keep-alive connections from
+  127.0.0.1 sending as fast as they were answered (or held to a rate), and
+  an enrolment with a live token tried once a second. **Each row is one run
+  of 16 seconds: an example of what happened once, not a rate that is
+  safe.** On the earlier lane, one row run twice (new requests held to
+  9,000 a second) gave 6 of 8 in one run and 4 of 8 in the other.
+
+  Real enrolments from **another address** (127.0.0.2, itself over its
+  limit), with the flood signing a new request for every send on two cores
+  (no preparation, nothing repeated, so the refusal memory plays no part):
+
+  | flood from 127.0.0.1 | answered a second | real enrolments from 127.0.0.2 served |
+  |---|---|---|
+  | none | | 6 of 6, 68 to 114 ms |
+  | new request per send, before the share per address | 21,800 | 3 of 6 |
+  | new request per send, now | 22,800 | 6 of 6, 342 to 814 ms |
+
+  Real enrolments from **the same address as the flood**, now:
+
+  | flood from 127.0.0.1 | answered a second | real enrolments from 127.0.0.1 served |
+  |---|---|---|
+  | one signed request replayed | 95,700 | 8 of 8 |
+  | 5,000 different signed requests in turn | 84,400 | 8 of 8 |
+  | new request per send, one core, held to 2,000 a second | 2,000 | 9 of 9 |
+  | the same, held to 4,000 | 4,000 | 9 of 9 |
+  | the same, held to 6,000 | 6,000 | 6 of 9 |
+  | the same, held to 9,000 | 9,000 | 3 of 9 |
+  | new request per send, two cores, not held | 22,800 | 1 of 9 |
+
+  The refused ones got their 429 within a millisecond or two with the
+  flood held to 9,000 a second. With the flood not held (the 22,800 row)
+  it took longer: 27 to 116 ms in one review run and 64 to 180 ms in
+  another. On the lane as
+  it was before the share per address, the reviewer measured 4 of 8 at
+  8,900 a second and 1 of 8 at 22,500 with the same tool, and an earlier
+  run here 8 of 8 at 5,900: the share has not made the same-address case
+  better, and at about 6,000 a second it may have made it a little worse
+  (128 places absorb a burst less well than 1,024). A share of 64 was
+  tried and not kept: between addresses it changed nothing (6 of 6), and
+  behind the flooding address it served 8 of 9 at 2,000 a second, 3 of 9
+  at 3,000 and 2 of 9 at 9,000. An earlier version of this section had a
+  table of floods cycling through sets of 20,000 to 200,000 prepared
+  requests (for example "held to 9,000 a second: 6 of 8"); those rows were
+  single runs on the earlier lane, described a costlier attack than is
+  needed, and are withdrawn. (An earlier figure still, "about 2,700 a
+  second, all the test machine could send", was the rate of a tool that
+  signed every request on a slower path; it was not what one machine can
+  send.) Measured before these changes and not again since (the reading
+  of the body is unchanged): 40 of 40 real enrolments beside 6 connections
+  that trickled their bodies (worst 89 ms) and 14 of 14 beside 50 (worst
+  71 ms). Known limits, kept:
+  - **A flood of new requests shuts out real enrolments behind its own
+    address. Not closed; a blocker under "Before a pilot".** The sender
+    needs no preparation, no set of requests and no cycling: it signs a new
+    request (one key, a random token of the right shape) for every send.
+    One core signs about 9,000 a second, which was enough to have 6 of 9
+    real enrolments from that address refused; two cores, 8 of 9. Every
+    such question is new, so the refusal memory and its size play no part,
+    and nothing is shared. Once the flood is above what the lane answers
+    (about 6,400 a second here), the address's 128 places are full most of
+    the time and a real enrolment from that address that arrives then is
+    answered 429 at once. The same if the database does not answer the
+    look-up. The agent has to be run again. Who is "behind the address":
+    every caller, when the gateway sits behind a reverse proxy that is not
+    named in `GATEWAY_TRUSTED_PROXIES` (the gateway warns at start); the
+    computers of one office behind one public address; and one IPv6 /64.
+    And only a caller that is itself beyond the 30 a minute: within the
+    allowance a request does not use the lane. The gateway cannot tell a
+    real token from a made-up one without asking the database; closing
+    this needs a token the gateway can check in memory, which is not built.
+  - **Many addresses.** Eight addresses flooding like that at once fill the
+    1,024 places, and then an enrolment from any address over its limit is
+    refused as above. Nothing here stops many addresses, as nothing stops
+    them at the limit.
+  - **One IPv6 customer is many addresses.** An IPv6 source is its /64,
+    and eight /64s fit inside one ordinary subscriber allocation (a /56 is
+    256 of them, a /48 is 65,536). One machine with such an allocation can
+    therefore flood from eight "addresses". In a review run (gateway
+    behind a named proxy, `X-Forwarded-For` cycling through nine /64s of
+    one /56, about 27,000 requests a second) three of six over-limit
+    enrolments from an unrelated IPv4 address were answered 429, and four
+    of six with 32 /64s; with nine addresses inside one /64, six of six
+    were served. So the protection between addresses holds against one
+    IPv4 address or one /64, not against one IPv6 customer. Not closed;
+    the closure is the same as for the same-address blocker (a token the
+    gateway can check in memory).
+  - **Other addresses are served, but slower.** Under the flood of new
+    requests the six enrolments from another address took 342 to 814 ms
+    here, and 257 to 621 ms in a review run against 66 to 112 ms without
+    the flood.
+  - A question belongs to the address that asked it first. An address that
+    asks a question another address is already waiting for shares that
+    entry and takes no place of its own; it cannot make the other's entry
+    count against the other more than once.
+  - A store that cannot answer many look-ups in one call (the in-memory
+    development store) is asked one at a time, two at once, as before.
+  - A flood still costs the gateway, per request, a connection and a
+    goroutine for at most about four seconds (two for the body, two in the
+    queue), up to 64 KB of body, two SHA-256 hashes for the question's
+    name, and one signature check unless the question was refused in the
+    last 30 seconds. It does not cost the sender a signature per request.
+    The gateway used all four cores at the rates above; memory stayed
+    small (80 to 150 MB resident).
+  - **The per-address limit does not bound guesses at a token**, since a
+    signed request beyond it still has its token looked up, and a caller
+    who signs learns whether a token is live (429 or 201) exactly as it
+    does within the limit (401 or 201). That is accepted: a token from the
+    API is 24 random bytes, 192 bits, lives for a limited time and enrols
+    once; at the 6,400 look-ups a second the lane allows, a year of
+    guessing is about 2^38 tries against 2^192 values (a guess repeated
+    within 30 seconds is not looked up again, which changes nothing). A second allowance
+    for look-ups would bring back the fault this lane exists to remove
+    (one caller using it up for everybody behind the address). Learning
+    that a token is live is of no more use than holding it, and whoever
+    holds it can enrol with it.
+  The gateway logs a warning at
   start when no proxy is named. The source is the connection's address. `X-Forwarded-For` is read only when the connection
   comes from a proxy listed in `GATEWAY_TRUSTED_PROXIES` (addresses or CIDR
   ranges, none wider than /8, no IPv4-mapped forms), from the right, up to
@@ -390,9 +585,11 @@ Consequences:
   there and takes no place. The look-up uses a pooled connection for one
   read. What this does not do: the count is kept in memory per gateway
   process, is lost on restart, and remembers 50,000 sources (when that many
-  are active, further ones are not limited); many addresses at once are not
-  stopped by it; and it counts successful enrolments too, so more than 30
-  machines enrolling in one minute from behind one address are slowed down.
+  are active, further ones are not limited); and many addresses at once are
+  not stopped by it. It counts successful enrolments too, but that slows
+  nobody down: enrolments with live tokens beyond the 30 a minute go
+  through the look-up above and are served (60 in 0.52 s in the reviewer's
+  run). What the limit holds back is requests that cannot enrol.
 - Second layer. If Postgres still ends a transaction as a deadlock victim
   (`40P01`), which under this order needs a session from outside the
   product, the API runs an audited transaction and the gateway a function
@@ -455,7 +652,15 @@ Tests:
   enrolment is a 201 in under a second; the limit per source address, with
   and without a trusted proxy, and the proxy lists that are refused; and the
   token look-up agrees with enrolment in both stores and in the database
-  test.
+  test. The share per source address: 200 different signed requests at
+  once from one address over its limit, with look-ups taking 0.8 seconds,
+  leave 128 waiting or being asked and about 72 answered 429 at once,
+  while an enrolment from another address over its limit is a 201
+  (`TestAFloodFromOneAddressLeavesTheLaneToOtherAddresses`); and in the
+  lane alone, 1,224 questions from one source hold 128 places, another
+  IPv4 address and another IPv6 /64 are queued and served, and the books
+  are empty afterwards (`enrol_lane_internal_test.go`). The same-address
+  case has no test that passes, because it is not closed.
 - API shares (`services/api/test/bounds.test.ts`): with clinic A's audit
   lock held, 30 enrolment-token calls, 30 autonomy changes, 30 kill switch
   "off" and 30 kill switch "on" calls for clinic A, one kind per run, leave
@@ -620,5 +825,28 @@ clinic data that may contain personal health information:
   clinic's own "on" by seconds in review.
 - Put the enrolment limit where every gateway instance sees it (the reverse
   proxy or a shared store); in the gateway it is per process.
+- **Blocker: enrolment can be denied to everyone behind one address by one
+  machine behind it.** A sender that signs a new enrolment request with a
+  made-up token for every send (one core, about 9,000 a second, no
+  preparation) fills its address's share of the look-up lane; real
+  enrolments from the same address that are over the 30 a minute are then
+  answered 429. Single 16-second runs on a 4-core test machine, database
+  20 ms away: 9 of 9 real enrolments served at 2,000 and at 4,000 flood
+  requests a second, 6 of 9 at 6,000, 3 of 9 at 9,000, 1 of 9 at 22,800.
+  Other addresses are still served (6 of 6 at 22,800), but slower (342
+  to 814 ms; in a review run 257 to 621 ms against 66 to 112 ms without
+  the flood), until about eight addresses do it at once. Eight addresses
+  need not be eight machines or networks: an IPv6 source is its /64, and
+  eight /64s fit inside one ordinary subscriber allocation (a /56 or a
+  /48), so one IPv6 customer can do it alone (nine /64s of one /56: three
+  of six enrolments from an unrelated address refused). The protection
+  between addresses holds against one IPv4 address or one /64, not
+  against one IPv6 customer. It cannot be closed in the lane: the gateway
+  has to ask the database whether a token is live. Before a pilot, issue
+  enrolment tokens the gateway can check without the database (for
+  example a keyed MAC inside the token, verified in memory), so that a
+  made-up token never costs a look-up; and name the reverse proxy
+  (`GATEWAY_TRUSTED_PROXIES`) in every deployment, since without it every
+  caller is "behind one address".
 - Have the prompt-injection suite for the AI operator (design section 5.6)
   use real ticket routes, not only fixtures.

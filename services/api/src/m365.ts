@@ -468,6 +468,24 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
       done();
     }
   }
+  /** As unscoped, but every row of the answer. */
+  async function unscopedRows<T extends pg.QueryResultRow>(sql: string, params: unknown[]): Promise<T[]> {
+    const { client, done } = await checkout(pool);
+    try {
+      await client.query("begin");
+      await client.query("set local role cyreva_app");
+      await client.query("set local lock_timeout = '5s'");
+      await client.query("set local statement_timeout = '15s'");
+      const r = await client.query<T>(sql, params);
+      await client.query("commit");
+      return r.rows;
+    } catch (err) {
+      await client.query("rollback").catch(() => {});
+      throw err;
+    } finally {
+      done();
+    }
+  }
   /** Consumes a state. */
   const consume = <T extends Started>(sql: string, state: string, ...more: unknown[]) =>
     unscoped<T>(sql, [hashToken(state), ...more]);
@@ -813,39 +831,63 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
    * but the failure page.
    */
   // A request that carries the state more than once is never an answer we
-  // act on, but each state it names is still spent: otherwise repeating the
-  // parameter would keep an answer address usable for a later replay.
+  // act on, but every state it names is still spent, wherever it stands
+  // among the others and however many there are: otherwise naming the real
+  // state after enough made-up ones would keep an answer address usable for
+  // a later replay.
+  //
+  // What bounds the work is the size of the request, not a count of states:
+  // a request head is at most 16 KB (Node's limit; a longer one is answered
+  // 431 before any of this runs) and a form at most the API's 64 KB body
+  // limit (413), so a request names at most some 360 well-formed states in
+  // its address or 1,450 in a form. They are spent in one statement, on one
+  // connection, and the request counts once against the rate limit.
   async function spend(req: FastifyRequest, via: "form_post" | "fragment" | "repeated"): Promise<void> {
     const body = typeof req.body === "string" ? req.body : "";
     await spendStates(req, new URLSearchParams(body).getAll("state"), via);
   }
-  async function spendStates(req: FastifyRequest, given: unknown[], via: "form_post" | "fragment" | "repeated"): Promise<void> {
-    const states = [...new Set(given.filter((v): v is string => typeof v === "string" && STATE.test(v)))].slice(0, 4);
-    for (const state of states) await spendOne(req, state, via);
-  }
-  async function spendOne(req: FastifyRequest, state: string, via: "form_post" | "fragment" | "repeated"): Promise<void> {
-    // Within the limit or beyond it, the state is spent; beyond it, in the narrow lane.
+  async function spendStates(req: FastifyRequest, given: string[], via: "form_post" | "fragment" | "repeated"): Promise<void> {
+    const states = [...new Set(given.filter((v) => STATE.test(v)))];
+    if (states.length === 0) return;
+    // In the order of their hashes, so that two requests naming the same
+    // states take the rows in the same order.
+    const hashes = states.map((state) => hashToken(state)).sort(Buffer.compare);
+    // Within the limit or beyond it, the states are spent; beyond it, in the narrow lane.
     const run = () =>
-      unscoped<Started & { purpose: string; tenant_id: string | null }>(
-        "select clinic_id, started_by_kind, started_by_id, purpose, tenant_id from integration_state_spend($1)",
-        [hashToken(state)],
+      unscopedRows<Started & { purpose: string; tenant_id: string | null }>(
+        `select s.clinic_id, s.started_by_kind, s.started_by_id, s.purpose, s.tenant_id
+         from unnest($1::bytea[]) with ordinality as named(state_hash, position)
+         cross join lateral integration_state_spend(named.state_hash) s
+         order by named.position`,
+        [hashes],
       );
-    const spent = allowed(req.ip, Date.now()) ? await run() : await overLimit(run);
-    if (!spent) return;
-    await inStateClinic(spent.clinic_id, (c) =>
-      audit(
-        c,
-        spent.clinic_id,
-        `${spent.started_by_kind}:${spent.started_by_id}`,
-        spent.purpose === "verify" ? "integration.verify_refused" : "integration.connect_refused",
-        {
-          kind: KIND,
-          ...(spent.tenant_id === null ? {} : { tenant_id: spent.tenant_id }),
-          reason: "answer_not_in_query",
-          via,
-        },
-      ),
-    );
+    const spent = (allowed(req.ip, Date.now()) ? await run() : await overLimit(run)) ?? [];
+    for (const one of spent) {
+      await inStateClinic(one.clinic_id, (c) =>
+        audit(
+          c,
+          one.clinic_id,
+          `${one.started_by_kind}:${one.started_by_id}`,
+          one.purpose === "verify" ? "integration.verify_refused" : "integration.connect_refused",
+          {
+            kind: KIND,
+            ...(one.tenant_id === null ? {} : { tenant_id: one.tenant_id }),
+            reason: "answer_not_in_query",
+            via,
+          },
+        ),
+      );
+    }
+  }
+  /**
+   * Every value of "state" in the request's address, read from the address
+   * itself, so that what is spent does not depend on how the framework's
+   * query parser treats repeats or how many parameters it keeps.
+   */
+  function statesInAddress(req: FastifyRequest): string[] {
+    const url = req.raw.url ?? "";
+    const at = url.indexOf("?");
+    return at === -1 ? [] : new URLSearchParams(url.slice(at + 1)).getAll("state");
   }
 
   // These routes live in a scope of their own so that the form parser below
@@ -888,14 +930,21 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
       // No HEAD twin: a link checker's HEAD request must not spend the state.
       { config: { public: true }, exposeHeadRoute: false },
       async (req, reply) => {
-        const query = (req.query ?? {}) as Record<string, unknown>;
+        const named = statesInAddress(req);
         // No state in the query at all: not an answer the server can see.
         // The page's script deals with one that is in the fragment.
-        if (!("state" in query)) return sendPage(reply, 400, PAGE_FRAGMENT, CSP_FRAGMENT);
+        if (named.length === 0) return sendPage(reply, 400, PAGE_FRAGMENT, CSP_FRAGMENT);
         // The shape of the state is checked next: it costs nothing, and a
         // request that cannot be a callback of ours uses up nobody's allowance.
-        if (Array.isArray(query.state)) {
-          await spendStates(req, query.state, "repeated");
+        if (named.length > 1) {
+          await spendStates(req, named, "repeated");
+          return sendPage(reply, 400, PAGE_FAILED);
+        }
+        // Exactly one in the address. Fastify's own reading of the query must
+        // agree, or the request is not acted on (and its state is spent).
+        const query = (req.query ?? {}) as Record<string, unknown>;
+        if (single(query, "state") !== named[0]) {
+          await spendStates(req, named, "repeated");
           return sendPage(reply, 400, PAGE_FAILED);
         }
         const state = single(query, "state");

@@ -18,6 +18,45 @@ type Loop struct {
 	// Facts gathers the inventory for a check-in; nil sends none.
 	Facts func(context.Context) map[string]json.RawMessage
 	Logf  func(format string, args ...any)
+	// Decoys places and watches the decoy files; nil means none. See Run.
+	Decoys *DecoyWatcher
+	// DecoysOff says why Decoys is nil, for the check-in: "off" (-no-decoys)
+	// or "failed" (the decoy state could not be read). Empty sends nothing.
+	DecoysOff string
+}
+
+// Names of the facts that tell the platform whether this device has decoys.
+// A device that reports decoys.watched 0 has no tripwire, whatever the reason.
+const (
+	FactDecoyState        = "decoys.state"         // watching, none, removed, off or failed
+	FactDecoysWatched     = "decoys.watched"       // files looked at: decoys in place, and changed files watched again since a release
+	FactDecoyDirsUnusable = "decoys.dirs_unusable" // configured directories without a watched decoy
+	// FactDecoyStaffDirs is how many directories other than the default one
+	// hold a watched decoy. With 0 the only decoys are the agent's own
+	// account's, and nothing running as a member of staff can trip one.
+	FactDecoyStaffDirs = "decoys.staff_dirs"
+)
+
+// decoyFacts adds the state of the decoys to the facts of a check-in.
+func (l *Loop) decoyFacts(facts map[string]json.RawMessage) map[string]json.RawMessage {
+	var s DecoyStatus
+	switch {
+	case l.Decoys != nil:
+		s = l.Decoys.Status()
+	case l.DecoysOff != "":
+		s = DecoyStatus{State: l.DecoysOff}
+	default:
+		return facts
+	}
+	if facts == nil {
+		facts = map[string]json.RawMessage{}
+	}
+	for k, v := range map[string]any{FactDecoyState: s.State, FactDecoysWatched: s.Watched, FactDecoyDirsUnusable: s.DirsUnusable, FactDecoyStaffDirs: s.StaffDirs} {
+		if b, err := json.Marshal(v); err == nil {
+			facts[k] = b
+		}
+	}
+	return facts
 }
 
 func (l *Loop) logf(format string, args ...any) {
@@ -49,6 +88,7 @@ func (l *Loop) Cycle(ctx context.Context) error {
 	if l.Facts != nil {
 		facts = l.Facts(ctx)
 	}
+	facts = l.decoyFacts(facts)
 	cmds, err := l.Client.CheckinWithResults(ctx, l.Identity, facts, acks, results)
 	if err != nil {
 		// Results and acknowledgements stay in the inbox for the next try.
@@ -96,6 +136,13 @@ func (l *Loop) RunQueued(ctx context.Context) {
 			res = protocol.CommandResult{ID: q.ID, Status: protocol.ResultRefused, Detail: "parameters too large"}
 		} else {
 			res = l.Executor.Execute(ctx, protocol.Command{ID: q.ID, Action: q.Action, Params: q.Params})
+		}
+		if q.Action == ActionRelease && l.Decoys != nil &&
+			(res.Status == protocol.ResultSucceeded || res.Status == protocol.ResultSimulated) {
+			// A person lifted the isolation. Whatever touches a decoy from
+			// here on is reported afresh, so that an attack that goes on
+			// gets the device isolated again.
+			l.Decoys.Rearm()
 		}
 		l.Inbox.Finish(res)
 		l.logf("command %s: %s", q.ID, describe(q.Action, l.Executor.Mode(), res))

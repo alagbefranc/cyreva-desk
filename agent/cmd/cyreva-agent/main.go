@@ -3,8 +3,16 @@
 // simulated (observe mode, the default) or carried out (-enforce), and the
 // result of each is reported at the following check-in.
 //
+// Unless -no-decoys is given it also places a few decoy files, looks at them
+// every -decoy-interval and reports a change as an alert. That is reporting,
+// not enforcement, so it happens in observe mode too. -decoy-dir names more
+// directories on this computer's own storage; -decoy-shared-dir names
+// folders other computers can write to, where a touch is recorded and
+// isolates nobody.
+//
 // "cyreva-agent ticket" instead opens one support ticket for this device and
-// exits; see runTicket.
+// exits; see runTicket. "cyreva-agent decoys remove" deletes the decoy files
+// and "cyreva-agent decoys plant" allows them again; see runDecoys.
 package main
 
 import (
@@ -29,13 +37,25 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "ticket" {
 		os.Exit(runTicket(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "decoys" {
+		os.Exit(runDecoys(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	gatewayURL := flag.String("gateway", "http://127.0.0.1:8443", "agent gateway URL")
 	token := flag.String("enrol-token", "", "one-time enrolment token (needed until enrolment completes)")
 	identityPath := flag.String("identity", "cyreva-identity.json", "path to the device identity file")
 	interval := flag.Duration("interval", time.Minute, "check-in interval")
 	once := flag.Bool("once", false, "check in once and exit")
 	enforce := flag.Bool("enforce", false, "carry out commands; without it the agent only reports what it would do (observe mode)")
+	noDecoys := flag.Bool("no-decoys", false, "do not place or watch decoy files")
+	decoyInterval := flag.Duration("decoy-interval", agent.DefaultDecoyInterval, "how often the decoy files are looked at")
+	var decoyDirs dirList
+	flag.Var(&decoyDirs, "decoy-dir", "a directory on this computer's own storage to place decoys in, besides the one next to the identity file; a touch there can get this computer isolated. Its real path, not a symbolic link. Not for a folder other computers can write to: see -decoy-shared-dir")
+	var decoySharedDirs dirList
+	flag.Var(&decoySharedDirs, "decoy-shared-dir", "a shared or network folder to place decoys in; a touch there is reported at medium and isolates nobody, because it may come from another computer. -decoy-dir and -decoy-shared-dir may be given up to seven times together")
 	flag.Parse()
+	if *decoyInterval < agent.MinDecoyInterval {
+		log.Fatalf("-decoy-interval: at least %s", agent.MinDecoyInterval)
+	}
 
 	executor, err := agent.NewExecutor(runtime.GOOS, *gatewayURL, *enforce)
 	if err != nil {
@@ -97,33 +117,92 @@ func main() {
 		Client: client, Identity: id, Inbox: inbox, InboxPath: inboxPath,
 		Executor: executor, Facts: agent.Collect, Logf: log.Printf,
 	}
+	if *noDecoys {
+		loop.DecoysOff = "off"
+		if _, err := os.Stat(agent.DecoyStatePath(*identityPath)); err == nil {
+			log.Print("decoys are off (-no-decoys): decoys placed earlier stay where they are, unwatched; \"cyreva-agent decoys remove\" deletes them")
+		}
+	} else {
+		// Placing and watching decoys changes nothing the clinic uses and
+		// reports only, so it is not held back by observe mode.
+		loop.Decoys, err = agent.LoadDecoysShared(*identityPath, decoyDirs, decoySharedDirs, client, id, log.Printf)
+		switch {
+		case errors.Is(err, agent.ErrTooManyDecoyDirs):
+			// Running with some of the directories would look like running
+			// with all of them.
+			log.Fatalf("-decoy-dir, -decoy-shared-dir: %v; not starting", err)
+		case loop.Decoys == nil:
+			loop.DecoysOff = "failed"
+			log.Printf("*** NO DECOYS: decoys are off for this run and a touch cannot be noticed: %v. The check-in reports decoys.state \"failed\" ***", err)
+		case err != nil:
+			log.Printf("decoy state unusable, starting with an empty one: alerts that waited in it are lost; decoys in the default directory that are still as placed are watched again, those in other directories are left where they are, unwatched: %v", err)
+		}
+	}
 	// A command a previous run started and did not finish is reported as
 	// failed and never run again.
 	loop.Recover()
-	for {
-		err := loop.Cycle(ctx)
-		if *once {
-			if err != nil {
-				os.Exit(1)
-			}
-			return
+	schedule := agent.DefaultSchedule(*interval, *decoyInterval)
+	if *once {
+		if err := loop.RunOnce(ctx, schedule); err != nil {
+			os.Exit(1)
 		}
-		wait := *interval
-		// Report fresh results soon: a restart may be less than a minute away.
-		if inbox.PendingResults() > 0 && wait > resultReportDelay {
-			wait = resultReportDelay
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
+		return
 	}
+	loop.Run(ctx, schedule)
 }
 
-// resultReportDelay is how soon the agent checks in again when it has
-// results to report. It stays above the gateway's minimum check-in interval.
-const resultReportDelay = 10 * time.Second
+// dirList collects a flag that may be given several times.
+type dirList []string
+
+func (d *dirList) String() string     { return strings.Join(*d, ", ") }
+func (d *dirList) Set(v string) error { *d = append(*d, v); return nil }
+
+// runDecoys is "cyreva-agent decoys remove|plant". remove deletes the decoy
+// files this agent placed and are still exactly as placed, and leaves a
+// marker so that a running agent does not report the deletions and no decoys
+// are placed again; plant takes the marker away. Neither contacts the gateway.
+// Run it as the account the agent runs as: it acts on what the agent's state
+// file says, and deletes only files that have a decoy's name and content.
+func runDecoys(args []string, stdout, stderr io.Writer) int {
+	usage := func() int {
+		fmt.Fprintln(stderr, "usage: cyreva-agent decoys remove|plant [-identity path]")
+		return 2
+	}
+	if len(args) == 0 {
+		return usage()
+	}
+	flags := flag.NewFlagSet("cyreva-agent decoys "+args[0], flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	identityPath := flags.String("identity", "cyreva-identity.json", "path to the device identity file")
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() > 0 {
+		return usage()
+	}
+	switch args[0] {
+	case "remove":
+		removed, left, ignored, err := agent.RemoveDecoys(*identityPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "decoys: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "%d decoy file(s) deleted", removed)
+		if left > 0 {
+			fmt.Fprintf(stdout, "; %d left in place because their content is not what the agent wrote", left)
+		}
+		if ignored > 0 {
+			fmt.Fprintf(stdout, "; %d record(s) in the state file named something that is not a decoy of this agent and nothing was done with them", ignored)
+		}
+		fmt.Fprintln(stdout, "; none will be placed or watched until \"cyreva-agent decoys plant\"")
+		return 0
+	case "plant":
+		if err := agent.PlantDecoys(*identityPath); err != nil {
+			fmt.Fprintf(stderr, "decoys: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "decoys are allowed again; a running agent places them within its decoy interval, otherwise at its next start")
+		return 0
+	}
+	return usage()
+}
 
 // runTicket is "cyreva-agent ticket": it opens one support ticket for this
 // device, signed with the device key, and prints the ticket's number. It is

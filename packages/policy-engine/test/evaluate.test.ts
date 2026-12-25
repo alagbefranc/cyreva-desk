@@ -6,7 +6,9 @@ import {
   type Approval,
   type PastAction,
   type PolicyContext,
+  DETECTION_ACTIONS,
   evaluate,
+  isAutomatic,
 } from "../src/index.ts";
 
 const NOW = new Date("2027-01-10T03:00:00Z");
@@ -206,5 +208,76 @@ describe("blast-radius limits", () => {
   it("counts device and account targets separately", () => {
     const d = evaluate(ai("device.restart", "dev-9"), ctx({ recentAiActions: five }));
     expect(d.outcome).toBe("execute");
+  });
+});
+
+describe("detection", () => {
+  const detection = (action: string, targetId = "dev-1"): ActionRequest => ({
+    clinicId: CLINIC,
+    action,
+    targetId,
+    requestedBy: "detection",
+    requesterId: "decoy",
+  });
+
+  it("is an automatic requester, like the AI operator; people are not", () => {
+    expect(isAutomatic("detection")).toBe(true);
+    expect(isAutomatic("ai_operator")).toBe(true);
+    expect(isAutomatic("technician")).toBe(false);
+    expect(isAutomatic("manager")).toBe(false);
+  });
+
+  it("isolates a device when the clinic has granted autonomy for isolation", () => {
+    const d = evaluate(detection("device.isolate"), ctx({ automaticActions: new Set(["device.isolate"]) }));
+    expect(d).toMatchObject({ outcome: "execute", tier: 1 });
+  });
+
+  it("stays in shadow mode without the grant", () => {
+    const d = evaluate(detection("device.isolate"), ctx({ automaticActions: new Set(["device.restart"]) }));
+    expect(d).toMatchObject({ outcome: "shadow", tier: 1 });
+  });
+
+  it.each([
+    ["clinic", { global: false, clinic: true }],
+    ["global", { global: true, clinic: false }],
+  ])("is stopped by the %s kill switch, which means no automatic actions", (_name, killSwitch) => {
+    const d = evaluate(detection("device.isolate"), ctx({ killSwitch }));
+    expect(d).toEqual({ outcome: "deny", reason: "kill switch is on: no automatic actions" });
+  });
+
+  it("may ask for nothing but isolation, even with autonomy granted for everything", () => {
+    for (const action of Object.keys(ACTION_CATALOG) as ActionType[]) {
+      const d = evaluate(detection(action), ctx());
+      if (DETECTION_ACTIONS.has(action)) expect(d.outcome).toBe("execute");
+      else expect(d).toEqual({ outcome: "deny", reason: `detection may not request "${action}"` });
+    }
+    expect([...DETECTION_ACTIONS]).toEqual(["device.isolate"]);
+  });
+
+  it("cannot be approved into a tier 3 action", () => {
+    const req = { ...detection("device.wipe"), approval: approval({ action: "device.wipe" }) };
+    expect(evaluate(req, ctx()).outcome).toBe("deny");
+  });
+
+  it("shares the blast radius with the AI operator: five devices an hour between them", () => {
+    const touched: PastAction[] = [1, 2, 3, 4, 5].map((n) => ({
+      action: "device.restart",
+      targetId: `dev-${n}`,
+      at: new Date(NOW.getTime() - 60_000),
+    }));
+    const d = evaluate(detection("device.isolate", "dev-6"), ctx({ recentAiActions: touched }));
+    expect(d).toMatchObject({ outcome: "pause_and_escalate" });
+    // A device already touched in the window takes no further slot.
+    expect(evaluate(detection("device.isolate", "dev-3"), ctx({ recentAiActions: touched })).outcome).toBe("execute");
+  });
+
+  it("needs a manager's confirmation from the third isolated device on, like the AI operator", () => {
+    const isolated: PastAction[] = ["dev-1", "dev-2"].map((targetId) => ({
+      action: "device.isolate",
+      targetId,
+      at: new Date(NOW.getTime() - 60_000),
+    }));
+    const d = evaluate(detection("device.isolate", "dev-3"), ctx({ recentAiActions: isolated }));
+    expect(d).toMatchObject({ outcome: "execute_pending_confirmation", tier: 2 });
   });
 });

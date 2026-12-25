@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -154,9 +155,27 @@ func (c *Client) signedPost(ctx context.Context, id *Identity, path string, body
 		return fmt.Errorf("gateway response exceeds %d bytes; not processed", limit)
 	}
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("gateway returned %s: %s", resp.Status, bytes.TrimSpace(data))
+		e := &StatusError{Code: resp.StatusCode, Status: resp.Status, Message: string(bytes.TrimSpace(data))}
+		if n, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && n > 0 {
+			e.RetryAfter = time.Duration(n) * time.Second
+		}
+		return e
 	}
 	return json.Unmarshal(data, out)
+}
+
+// StatusError is a gateway answer other than success. The gateway's error
+// texts are fixed sentences and repeat nothing from the request.
+type StatusError struct {
+	Code    int
+	Status  string
+	Message string
+	// RetryAfter is the gateway's Retry-After, zero if it gave none.
+	RetryAfter time.Duration
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("gateway returned %s: %s", e.Status, e.Message)
 }
 
 // Enrol registers id's key using a one-time token and fills in the device
@@ -269,6 +288,42 @@ func (c *Client) OpenTicket(ctx context.Context, id *Identity, subject, details 
 	}
 	if resp.TicketID == "" {
 		return resp, errors.New("gateway returned no ticket")
+	}
+	return resp, nil
+}
+
+// ErrAlertNotAcceptable means an alert was not sent because the gateway
+// would refuse it; sending it again cannot help.
+var ErrAlertNotAcceptable = errors.New("alert not acceptable: kind, severity, dedup key or detail outside the limits")
+
+// ReportAlert sends one signed alert about this device. A fresh nonce is
+// used for every call, so a call repeated after a lost answer is counted by
+// the gateway on the alert the dedup key names instead of making a second
+// one. The detail may name files; it is not logged here and must not be
+// logged by the caller.
+func (c *Client) ReportAlert(ctx context.Context, id *Identity, kind, severity, dedupKey string, detail map[string]string) (protocol.AlertResponse, error) {
+	var resp protocol.AlertResponse
+	if !id.Enrolled() {
+		return resp, errors.New("device is not enrolled")
+	}
+	if !protocol.ValidAlert(kind, severity, dedupKey, detail) {
+		return resp, ErrAlertNotAcceptable
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return resp, err
+	}
+	body, err := json.Marshal(protocol.AlertRequest{
+		Nonce: hex.EncodeToString(nonce), Kind: kind, Severity: severity, DedupKey: dedupKey, Detail: detail,
+	})
+	if err != nil {
+		return resp, err
+	}
+	if err := c.signedPost(ctx, id, "/v1/alerts", body, &resp); err != nil {
+		return resp, err
+	}
+	if resp.AlertID == "" {
+		return resp, errors.New("gateway returned no alert")
 	}
 	return resp, nil
 }

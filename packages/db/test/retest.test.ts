@@ -109,7 +109,9 @@ describe("upgrading a database written by the previous release", () => {
     const applied = await migrate(db);
     expect(applied.slice(0, 2)).toEqual(["0003_hardening.sql", "0004_role_membership.sql"]);
     expect(applied).toContain("0005_retest_fixes.sql");
-    expect(applied.slice(-3)).toEqual(["0006_command_results.sql", "0007_m365.sql", "0008_tickets.sql"]);
+    expect(applied.slice(-4)).toEqual(["0006_command_results.sql", "0007_m365.sql", "0008_tickets.sql", "0009_alerts.sql"]);
+    // Nothing is left to apply, and nothing after 0009 exists.
+    expect(await migrate(db)).toEqual([]);
   });
 
   it("lower-cases stored device ids", async () => {

@@ -23,7 +23,11 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   (`command.delivered`), cancellation by a kill switch, and an acknowledgement
   that arrives after a cancellation. Queuing is covered by the audited action
   request or approval that caused it.
-- A check-in hands over at most 50 commands, oldest first. While a clinic or
+- A check-in hands over at most 50 commands, oldest first. "Oldest" is
+  `commands.created_at`, which the API sets from the clock while the
+  decision that queues the command holds the clinic's decision lock, not
+  from the start of its transaction: a clinic's commands are handed over in
+  the order they were decided (ADR 0009, "A release on its way"). While a clinic or
   global AI kill switch is on, AI-requested commands are cancelled, not held,
   and nothing queued before a switch-off is delivered after it.
 - The gateway bounds how long a request can wait on the database. A
@@ -50,8 +54,9 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   safe; after a 500 or a timeout the ticket may exist.
 - Enrolment is the one route that needs no credential to try. The gateway
   counts enrolment requests per source address (30 a minute by default,
-  then 429 with `Retry-After` unless the request carries a live token; IPv6
-  by /64). The
+  then 429 with `Retry-After` unless the request is a complete, signed
+  enrolment with a live token; IPv6 by /64; ADR 0008 has what bounds the
+  look-ups behind that "unless" and what it leaves open). The
   source is the address the connection comes from; `X-Forwarded-For` is
   read only from a proxy named in `GATEWAY_TRUSTED_PROXIES`, from the right,
   up to the first address that is not such a proxy. The count is kept in
@@ -60,7 +65,10 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   limited. A request that passes is checked and its token looked up
   (`gateway_enrol_clinic`, a read that takes no lock) before it waits for
   anything, so a made-up, expired or used token is refused with 401 at once
-  and cannot keep a real enrolment waiting.
+  (429 from a source over its limit) and cannot keep a real enrolment
+  waiting. An enrolment token is `enr_` and 24 random bytes (192 bits);
+  the per-address limit does not bound guesses at one, and does not need
+  to (ADR 0008).
 - The agent keeps an inbox file next to the identity file
   (`<identity name>.inbox.json`): the command IDs it still has to acknowledge
   and the IDs it has already seen, the commands it has received and not yet

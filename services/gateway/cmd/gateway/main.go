@@ -8,6 +8,10 @@
 // enrolment requests is per source address; behind a proxy every connection
 // comes from the proxy, and only a connection from a proxy named here has
 // its X-Forwarded-For read. Unset, the source is the connection's address.
+//
+// A request beyond that limit still enrols if its token is a live one. The
+// look-ups that decide it use a quarter of the database pool, at least two
+// connections (gateway.Limits.OverLimitLookups).
 package main
 
 import (
@@ -26,6 +30,7 @@ func main() {
 		addr = "127.0.0.1:8443"
 	}
 	var store gateway.Store
+	lookups := gateway.DefaultOverLimitLookups
 	if url := os.Getenv("DATABASE_URL"); url != "" {
 		pg, err := gateway.NewPGStore(context.Background(), url)
 		if err != nil {
@@ -38,6 +43,7 @@ func main() {
 			log.Fatalf("database: %v", err)
 		}
 		store = pg
+		lookups = max(lookups, pg.PoolSize()/4)
 	} else {
 		mem := gateway.NewMemoryStore()
 		token := mem.IssueToken("dev-clinic", time.Hour, time.Now())
@@ -58,7 +64,7 @@ func main() {
 	// together: inside WriteTimeout and the agent's own 30 seconds.
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           gateway.NewServerWith(store, gateway.Limits{TrustedProxies: proxies}).Handler(),
+		Handler:           gateway.NewServerWith(store, gateway.Limits{TrustedProxies: proxies, OverLimitLookups: lookups}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,

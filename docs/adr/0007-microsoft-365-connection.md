@@ -153,11 +153,25 @@ on that page.
    - **spends the state because it was presented**, before anything else is
      looked at (`integration_verify_consume`): a known, open sign-in state
      is used up by a request without the cookie, with another browser's
-     cookie, with `error`, with no code, with the state given more than
-     once, and by a request that arrives while the address is over its rate
-     limit, short of the saturating flood described under "The browser
-     routes". The
-     verifier is erased in the same statement;
+     cookie, with `error`, with no code, and by a request that arrives
+     while the address is over its rate limit, short of the saturating
+     flood described under "The browser routes". The
+     verifier is erased in the same statement. A request that names
+     `state` more than once is never acted on, and **every well-formed
+     state it names is spent** (`integration_state_spend`, audited
+     `answer_not_in_query`, `via: repeated`), wherever the real one stands
+     among them and however many there are. (Before, only the first four
+     distinct states were spent: a real state named fifth stayed open and
+     the same code and state, presented once afterwards in the starting
+     browser, showed the confirmation code.) The states are read from the
+     request's address itself, not from the framework's parsed query, and
+     are spent in one statement, in the order of their hashes. What bounds
+     that work is the size of the request: Node refuses a request head
+     over 16 KB with 431 before the API sees it, so an address names at
+     most about 360 states. Known limit: such an over-long request is not
+     read at all, so a state named in it is not spent; it is in the
+     position of an address that was never presented, which is one of the
+     cases listed under "What verification still does not prove";
    - goes on **only if the request carries the cookie whose hash was stored
      in step 6**. Otherwise the function hands out neither the verifier nor
      the nonce hash, `integration.verify_refused` is audited with
@@ -211,6 +225,11 @@ on that page.
   reads `state` from the form, spends that state (`integration_state_spend`),
   audits `answer_not_in_query` (`via: form_post`) and shows the failure
   page. The code in the form is not looked at, with or without the cookie.
+  A form that names several states has every well-formed one spent, in one
+  statement, as a repeated state in the query has; so has the body sent to
+  `.../callback/spend` below. A form is at most 64 KB (about 1,450
+  states; the tests spend the last of 1,401); a larger
+  one is refused unread with 413 and spends nothing.
   (A cross-site POST does not carry a `SameSite=Lax` cookie anyway.)
 - `response_mode=fragment`: the browser keeps `#code=...&state=...` to
   itself and asks the server for the callback with no query. The answer is
@@ -341,8 +360,11 @@ token.
     made-up states therefore does not turn a real answer away or leave it
     unspent, as long as fewer than 5000 over-limit look-ups are waiting
     (see below);
-  - a `POST` to the callback or to `.../spend` spends its state all the
-    same.
+  - a `POST` to the callback or to `.../spend`, and a `GET` of the
+    callback that names more than one state, spend every state they name
+    all the same.
+  A request that names several states counts once against the limit,
+  however many it names, and costs one statement.
   These over-limit statements share two database connections and a queue of
   at most 5000 waiting requests. Only when more than that are waiting at
   once is a request answered 429 (or its POST ignored) without the look-up;
@@ -509,6 +531,9 @@ What they do **not** establish:
   - the administrator's browser cannot reach this API at that moment (no
     route, a filter, a proxy error), so the address with `code` and `state`
     stays in the address bar unused; or
+  - the address was presented only inside a request too large to be read
+    (a request head over 16 KB is refused with 431 by the HTTP server, a
+    form over 64 KB with 413), which spends nothing; or
   - the attacker changed `response_mode` to `fragment` **and** the fragment
     page's script did not run or could not reach `.../callback/spend`
     (scripts disabled, an extension that blocks inline scripts, a network

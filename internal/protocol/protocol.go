@@ -108,6 +108,186 @@ type TicketResponse struct {
 	Number int `json:"number"`
 }
 
+// Alert kinds a device may report. A kind is a short dotted identifier, so
+// more can follow; the gateway accepts only the ones listed here.
+const (
+	AlertDecoyTouched = "decoy.touched"
+)
+
+// Severities of an alert, lowest first.
+const (
+	SeverityLow      = "low"
+	SeverityMedium   = "medium"
+	SeverityHigh     = "high"
+	SeverityCritical = "critical"
+)
+
+// Limits on what an alert may carry, in bytes.
+const (
+	MaxAlertDedupKeyLen = 128
+	MaxAlertPathBytes   = 1024
+	MaxAlertTextBytes   = 256
+	MaxAlertDecoyLen    = 64
+)
+
+// Members of the detail of a decoy.touched alert. All are optional.
+const (
+	AlertDetailPath      = "path"      // the decoy that was touched, at most MaxAlertPathBytes
+	AlertDetailOperation = "operation" // one of the AlertOp values
+	AlertDetailProcess   = "process"   // the program that touched it, at most MaxAlertTextBytes
+	AlertDetailUser      = "user"      // the account it ran as, at most MaxAlertTextBytes
+	AlertDetailDecoy     = "decoy"     // the agent's name for the decoy: 1 to MaxAlertDecoyLen of A-Z a-z 0-9 _ . : -
+)
+
+// What was done to a decoy.
+const (
+	AlertOpRead     = "read"
+	AlertOpWrite    = "write"
+	AlertOpRename   = "rename"
+	AlertOpDelete   = "delete"
+	AlertOpMetadata = "metadata"
+	AlertOpOther    = "other"
+)
+
+// AlertRequest reports something the agent detected on its own device. It is
+// signed like a check-in and sent to POST /v1/alerts.
+//
+// The platform takes every member as the device's claim. Kind and Severity
+// select a fixed rule (today: decoy.touched at high or critical leads to a
+// request to isolate THIS device); nothing in Detail or DedupKey is ever read
+// to decide anything. Detail may name files, programs and users: it is stored
+// and shown to the clinic's manager and Cyreva's staff, and is never to be
+// logged.
+type AlertRequest struct {
+	// Nonce makes the request unique so a captured one cannot be replayed.
+	Nonce    string `json:"nonce"`
+	Kind     string `json:"kind"`
+	Severity string `json:"severity"`
+	// DedupKey names "the same thing again": a report with the kind and key
+	// of an alert this device raised within the last hour, and that nobody
+	// has dismissed or closed, raises that alert's count (and its severity,
+	// if this report's is higher) instead of making a new alert. 1 to
+	// MaxAlertDedupKeyLen of A-Z a-z 0-9 _ . : -. Use something stable that
+	// says nothing by itself, such as the decoy's name or a hash of its path.
+	DedupKey string `json:"dedup_key"`
+	// Detail is a flat object of strings with a closed list of names per
+	// kind; see ValidAlertDetail.
+	Detail map[string]string `json:"detail,omitempty"`
+}
+
+// AlertResponse is the gateway's answer: 201 for a new alert, 200 for a repeat.
+type AlertResponse struct {
+	AlertID string `json:"alert_id"`
+	// Repeat is true when the report was counted on an existing alert.
+	Repeat bool `json:"repeat"`
+}
+
+// ValidAlertKind reports whether s is a kind a device may report.
+func ValidAlertKind(s string) bool {
+	return s == AlertDecoyTouched
+}
+
+// ValidAlertSeverity reports whether s is one of the four severities.
+func ValidAlertSeverity(s string) bool {
+	switch s {
+	case SeverityLow, SeverityMedium, SeverityHigh, SeverityCritical:
+		return true
+	}
+	return false
+}
+
+func alertIdentifier(s string, max int) bool {
+	if len(s) < 1 || len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '_', c == '.', c == ':', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ValidAlertDedupKey reports whether s may be a dedup key.
+func ValidAlertDedupKey(s string) bool {
+	return alertIdentifier(s, MaxAlertDedupKeyLen)
+}
+
+// alertTextForbidden lists the code points a text value in an alert's detail
+// may not contain: control characters, line and paragraph separators,
+// direction marks and bidirectional controls, characters that show nothing
+// (soft hyphen, zero-width and format characters, tags), and U+FFFD, which is
+// what a decoder leaves where the bytes sent were not valid UTF-8. A fixed
+// list, the same one as alert_text_ok in migration 0009 (and the table in ADR
+// 0009), so that Go and Postgres agree whatever Unicode version each has.
+var alertTextForbidden = []runeRange{
+	{0x0000, 0x001f}, {0x007f, 0x009f}, {0x00ad, 0x00ad}, {0x061c, 0x061c}, {0x180e, 0x180e},
+	{0x200b, 0x200f}, {0x2028, 0x202e}, {0x2060, 0x206f}, {0xfeff, 0xfeff}, {0xfff9, 0xfffd},
+	{0xe0000, 0xe0fff},
+}
+
+// ValidAlertText reports whether s is one line of visible text of 1 to max
+// bytes: valid UTF-8 and none of the code points in alertTextForbidden.
+// Because U+FFFD is refused, text that a JSON decoder "repaired" (invalid
+// bytes, an unpaired surrogate escape) is refused too, not stored rewritten.
+func ValidAlertText(s string, max int) bool {
+	if len(s) < 1 || len(s) > max || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if inRanges(r, alertTextForbidden) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidAlertDetail reports whether detail may be stored for an alert of this
+// kind. The names are a closed list per kind, spelled exactly; any other
+// name, or a kind without a list, is refused. Nil and empty are accepted.
+// alert_detail_ok (migration 0009) holds the same rules.
+func ValidAlertDetail(kind string, detail map[string]string) bool {
+	if kind != AlertDecoyTouched {
+		return false
+	}
+	for name, v := range detail {
+		switch name {
+		case AlertDetailPath:
+			if !ValidAlertText(v, MaxAlertPathBytes) {
+				return false
+			}
+		case AlertDetailProcess, AlertDetailUser:
+			if !ValidAlertText(v, MaxAlertTextBytes) {
+				return false
+			}
+		case AlertDetailOperation:
+			switch v {
+			case AlertOpRead, AlertOpWrite, AlertOpRename, AlertOpDelete, AlertOpMetadata, AlertOpOther:
+			default:
+				return false
+			}
+		case AlertDetailDecoy:
+			if !alertIdentifier(v, MaxAlertDecoyLen) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ValidAlert reports whether everything but the nonce of an alert request is
+// acceptable. The agent can check before it sends; the gateway's handler,
+// both of its stores and gateway_report_alert check again.
+func ValidAlert(kind, severity, dedupKey string, detail map[string]string) bool {
+	return ValidAlertKind(kind) && ValidAlertSeverity(severity) && ValidAlertDedupKey(dedupKey) &&
+		ValidAlertDetail(kind, detail)
+}
+
 // MaxNonceLen is the longest nonce the gateway takes.
 const MaxNonceLen = 64
 

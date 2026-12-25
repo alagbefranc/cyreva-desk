@@ -338,6 +338,40 @@ func (s *PGStore) OpenTicket(ctx context.Context, deviceID, nonce, subject, deta
 	return t, nil
 }
 
+func (s *PGStore) ReportAlert(ctx context.Context, deviceID, nonce string, a Alert) (AlertReceipt, error) {
+	// Checked here first, in the order MemoryStore uses: Postgres cannot even
+	// receive a NUL or invalid UTF-8. The function checks the same rules again.
+	if !protocol.ValidNonce(nonce) {
+		return AlertReceipt{}, ErrNonceInvalid
+	}
+	if !ValidAlert(a) {
+		return AlertReceipt{}, ErrAlertInvalid
+	}
+	if !uuidPattern.MatchString(deviceID) {
+		return AlertReceipt{}, ErrDeviceUnknown
+	}
+	detail := a.Detail
+	if detail == nil {
+		detail = map[string]string{}
+	}
+	detailJSON, err := json.Marshal(detail)
+	if err != nil {
+		return AlertReceipt{}, err
+	}
+	var r AlertReceipt
+	err = againAfterDeadlock(ctx, func() error {
+		return s.sent(ctx, func(ctx context.Context, c *pgxpool.Conn) error {
+			return c.QueryRow(ctx,
+				"select alert_id::text, repeat, report_count from gateway_report_alert($1, $2, $3, $4, $5, $6::jsonb)",
+				deviceID, nonce, a.Kind, a.Severity, a.DedupKey, string(detailJSON)).Scan(&r.ID, &r.Repeat, &r.Count)
+		})
+	})
+	if err != nil {
+		return AlertReceipt{}, mapCheckinError(err)
+	}
+	return r, nil
+}
+
 func mapCheckinError(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
@@ -354,6 +388,10 @@ func mapCheckinError(err error) error {
 			return ErrTicketInvalid
 		case "CY006":
 			return ErrNonceInvalid
+		case "CY007":
+			return ErrAlertInvalid
+		case "CY008":
+			return ErrAlertRate
 		case "40P01", "55P03", "57014":
 			// Still a deadlock victim after every attempt, a lock wait that
 			// ran out, or the statement timeout. Postgres ended the

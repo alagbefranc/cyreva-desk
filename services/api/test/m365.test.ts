@@ -1904,7 +1904,7 @@ describe("account commands", () => {
     expect(claimed).toMatchObject([{ command_action: "account.lock", target_user: user }]);
     await as("cyreva_connector", "select connector_command_result($1, 'refused', 'Microsoft 365 is not connected for this clinic')", [claimed[0].command_id]);
     const shown = (await call(c.mgr, "GET", `/v1/clinics/${c.id}/actions`)).json().actions.find((x: { id: string }) => x.id === r.json().id);
-    expect(shown).toMatchObject({ status: "failed", commandStatus: "delivered", resultStatus: "refused", resultDetail: "Microsoft 365 is not connected for this clinic" });
+    expect(shown).toMatchObject({ status: "failed", commandStatus: "delivered", resultStatus: "refused", resultDetail: { untrusted: true, text: "Microsoft 365 is not connected for this clinic" } });
   });
 
   it("cannot target a user of another clinic, or a device ID", async () => {
@@ -2287,6 +2287,114 @@ describe("Microsoft's answer counts only in the browser that began the sign-in",
     expect(codeOn(replay.body)).toBeUndefined();
     expect(fake.calls).toEqual([]);
     expect(await link(attacker)).toMatchObject({ status: "unverified" });
+  });
+
+  // The reviewer's replay: the real state named after four made-up ones was
+  // not spent (only the first four distinct states were), and the same code
+  // and state presented once afterwards showed the confirmation code. Every
+  // well-formed state a request names is spent now, wherever it stands.
+  describe("a real state named among other states is spent wherever it stands", () => {
+    const madeUp = (n: number) => Array.from({ length: n }, () => `m365v_${randomBytes(24).toString("base64url")}`);
+    const answered = async () => {
+      const { attacker, linkUrl } = await attack();
+      const mine = await openLink(linkUrl);
+      const answer = new URL(fake.signIn(mine.authorizeUrl));
+      fake.calls.length = 0;
+      return { attacker, mine, code: answer.searchParams.get("code")!, state: answer.searchParams.get("state")! };
+    };
+    const neverAgain = async (a: Awaited<ReturnType<typeof answered>>, via: string) => {
+      expect(await signInRow(a.attacker)).toMatchObject({ used: true, verifier: null });
+      expect((await lastAudit(a.attacker)).detail).toMatchObject({ reason: "answer_not_in_query", via });
+      const replay = await callback({ code: a.code, state: a.state }, "GET", app, cookieHeader(a.mine.cookie));
+      expect(replay.statusCode).toBe(400);
+      expect(codeOn(replay.body)).toBeUndefined();
+      expect(fake.calls).toEqual([]);
+      expect(await link(a.attacker)).toMatchObject({ status: "unverified" });
+    };
+    const inQuery = (code: string, states: string[], before = "") =>
+      app.inject({
+        method: "GET",
+        url: `/v1/integrations/microsoft365/callback?${before}code=${encodeURIComponent(code)}&${states.map((v) => `state=${v}`).join("&")}`,
+      });
+
+    it("fifth in the address, after four made-up states", async () => {
+      const a = await answered();
+      const got = await inQuery(a.code, [...madeUp(4), a.state]);
+      expect(got.statusCode).toBe(400);
+      expect(codeOn(got.body)).toBeUndefined();
+      await neverAgain(a, "repeated");
+    });
+
+    it("last in an address as long as the server reads (300 made-up states), and first in one", async () => {
+      const last = await answered();
+      const got = await inQuery(last.code, [...madeUp(300), last.state]);
+      expect(got.statusCode).toBe(400);
+      await neverAgain(last, "repeated");
+      const first = await answered();
+      expect((await inQuery(first.code, [first.state, ...madeUp(300)])).statusCode).toBe(400);
+      await neverAgain(first, "repeated");
+    });
+
+    it("two real states of two clinics in one address are both spent, and each clinic's refusal is audited", async () => {
+      const one = await answered();
+      const two = await answered();
+      expect((await inQuery(one.code, [...madeUp(5), one.state, ...madeUp(5), two.state])).statusCode).toBe(400);
+      await neverAgain(one, "repeated");
+      await neverAgain(two, "repeated");
+    });
+
+    it("after a thousand other parameters", async () => {
+      const junk = Array.from({ length: 1001 }, (_, i) => `p${i}=1`).join("&") + "&";
+      const repeated = await answered();
+      expect((await inQuery(repeated.code, [...madeUp(4), repeated.state], junk)).statusCode).toBe(400);
+      await neverAgain(repeated, "repeated");
+      // Named once after them, without the cookie: spent as any answer from another browser is.
+      const alone = await answered();
+      const got = await inQuery(alone.code, [alone.state], junk);
+      expect(got.statusCode).toBe(400);
+      expect(got.body).toMatch(FAILED_PAGE);
+      expect(await signInRow(alone.attacker)).toMatchObject({ used: true, verifier: null });
+    });
+
+    it("fifth in a form post, and last of 1,400 in a form as large as the server reads", async () => {
+      const post = (path: string, states: string[]) =>
+        app.inject({
+          method: "POST",
+          url: `/v1/integrations/microsoft365/${path}`,
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          payload: states.map((v) => `state=${v}`).join("&"),
+        });
+      const fifth = await answered();
+      expect((await post("callback", [...madeUp(4), fifth.state])).statusCode).toBe(400);
+      await neverAgain(fifth, "form_post");
+      const last = await answered();
+      const began = Date.now();
+      expect((await post("callback", [...madeUp(1400), last.state])).statusCode).toBe(400);
+      expect(Date.now() - began).toBeLessThan(5000);
+      await neverAgain(last, "form_post");
+      const handedIn = await answered();
+      expect((await post("callback/spend", [...madeUp(4), handedIn.state])).statusCode).toBe(204);
+      await neverAgain(handedIn, "fragment");
+    });
+
+    it("from an address over its rate limit too, and the whole request counts once against the limit", async () => {
+      const limited = build({ perAddress: 3, total: 300, windowMs: 60_000 });
+      try {
+        const a = await answered();
+        // One request naming 300 states uses one of the three, not all of them.
+        const many = (states: string[]) =>
+          limited.inject({ method: "GET", url: `/v1/integrations/microsoft365/callback?code=x&${states.map((v) => `state=${v}`).join("&")}` });
+        expect((await many(madeUp(300))).statusCode).toBe(400);
+        expect((await callback({ code: "x", state: madeUp(1)[0]! }, "GET", limited, {})).statusCode).toBe(400);
+        expect((await callback({ code: "x", state: madeUp(1)[0]! }, "GET", limited, {})).statusCode).toBe(400);
+        expect((await callback({ code: "x", state: madeUp(1)[0]! }, "GET", limited, {})).statusCode).toBe(429);
+        // Beyond the limit the real state, named fifth, is spent all the same.
+        expect((await many([...madeUp(4), a.state])).statusCode).toBe(400);
+        await neverAgain(a, "repeated");
+      } finally {
+        await limited.close();
+      }
+    });
   });
 
   it("response_mode=fragment: the server is asked for the callback with no query; the page's one script spends the state and never sends the code", async () => {

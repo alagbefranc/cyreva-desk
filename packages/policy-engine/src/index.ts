@@ -49,7 +49,30 @@ export function isActionType(value: string): value is ActionType {
   return Object.prototype.hasOwnProperty.call(ACTION_CATALOG, value);
 }
 
-export type Requester = "ai_operator" | "technician" | "manager";
+/**
+ * Who asks. "detection" is the platform itself acting on an alert by a fixed
+ * rule (for example a touched decoy file leading to isolation). It is not a
+ * person and not the AI operator, and it has no API token.
+ */
+export type Requester = "ai_operator" | "technician" | "manager" | "detection";
+
+/**
+ * True for a requester that acts with no person deciding at that moment: the
+ * AI operator and detection. Everything that holds the AI operator back
+ * holds these back: the kill switch ("no automatic actions"), the clinic's
+ * autonomy grants (shadow mode without one) and the blast-radius limits,
+ * which they share.
+ */
+export function isAutomatic(requester: Requester): boolean {
+  return requester === "ai_operator" || requester === "detection";
+}
+
+/**
+ * The only actions detection may ask for, whatever the alert. A rule that
+ * reacts to something a device reported must not be able to wipe, delete or
+ * touch accounts.
+ */
+export const DETECTION_ACTIONS: ReadonlySet<ActionType> = new Set<ActionType>(["device.isolate"]);
 
 /** A manager's recorded approval of one specific tier 3 action. */
 export interface Approval {
@@ -71,7 +94,7 @@ export interface ActionRequest {
   readonly approval?: Approval;
 }
 
-/** An action the AI operator already executed, used for rate limiting. */
+/** An action already executed for an automatic requester (the AI operator or detection), used for rate limiting. */
 export interface PastAction {
   readonly action: ActionType;
   readonly targetId: string;
@@ -79,7 +102,7 @@ export interface PastAction {
 }
 
 export interface Limits {
-  /** Distinct targets of one kind the AI may act on per clinic per window. */
+  /** Distinct targets of one kind the automatic requesters together may act on per clinic per window. */
   readonly maxTargetsPerWindow: Readonly<Record<TargetKind, number>>;
   readonly windowMs: number;
   /** Isolating this many devices in one window needs manager confirmation. */
@@ -104,7 +127,11 @@ export interface PolicyContext {
    * absent is in shadow mode: the AI decides, a person acts.
    */
   readonly automaticActions: ReadonlySet<ActionType>;
-  /** AI-executed actions for this clinic, at least covering the window. */
+  /**
+   * Actions executed for this clinic on the request of an automatic
+   * requester (the AI operator and detection together), at least covering
+   * the window. The name predates detection.
+   */
   readonly recentAiActions: readonly PastAction[];
   readonly limits?: Limits;
 }
@@ -146,11 +173,24 @@ export function evaluate(req: ActionRequest, ctx: PolicyContext): Decision {
   const action = req.action;
   const spec: ActionSpec = ACTION_CATALOG[action];
   const tier = spec.tier;
-  const byAi = req.requestedBy === "ai_operator";
+  const automatic = isAutomatic(req.requestedBy);
 
-  // Kill switch: the AI falls back to notify-only. People can still act.
-  if (byAi && (ctx.killSwitch.global || ctx.killSwitch.clinic)) {
-    return { outcome: "deny", reason: "kill switch is on: AI operator is in notify-only mode" };
+  // Kill switch: no automatic actions. The AI operator falls back to
+  // notify-only and detection requests nothing that runs. People can still act.
+  if (automatic && (ctx.killSwitch.global || ctx.killSwitch.clinic)) {
+    return {
+      outcome: "deny",
+      reason:
+        req.requestedBy === "ai_operator"
+          ? "kill switch is on: AI operator is in notify-only mode"
+          : "kill switch is on: no automatic actions",
+    };
+  }
+
+  // Detection has a closed list of its own, checked before anything else
+  // could let a request through.
+  if (req.requestedBy === "detection" && !DETECTION_ACTIONS.has(action)) {
+    return { outcome: "deny", reason: `detection may not request "${action}"` };
   }
 
   // Tier 3 always needs a fresh, matching approval from a clinic manager,
@@ -161,7 +201,7 @@ export function evaluate(req: ActionRequest, ctx: PolicyContext): Decision {
     return { outcome: "execute", tier, reason: "approved by clinic manager" };
   }
 
-  if (!byAi) {
+  if (!automatic) {
     return { outcome: "execute", tier, reason: `requested by ${req.requestedBy}` };
   }
 
@@ -169,7 +209,8 @@ export function evaluate(req: ActionRequest, ctx: PolicyContext): Decision {
     return { outcome: "shadow", tier, reason: "action type has not been granted autonomy" };
   }
 
-  // Blast-radius limit on distinct targets the AI has touched recently.
+  // Blast-radius limit on distinct targets touched automatically (by the AI
+  // operator or detection) recently.
   const windowStart = ctx.now.getTime() - limits.windowMs;
   const recent = ctx.recentAiActions.filter((p) => p.at.getTime() >= windowStart);
   const touched = new Set(

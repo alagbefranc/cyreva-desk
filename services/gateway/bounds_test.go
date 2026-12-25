@@ -1,12 +1,16 @@
 package gateway_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -167,6 +171,11 @@ func (s *floodStore) Checkin(ctx context.Context, id, nonce string, facts map[st
 func (s *floodStore) OpenTicket(ctx context.Context, id, nonce, subject, details string) (gateway.Ticket, error) {
 	s.hold()
 	return s.MemoryStore.OpenTicket(ctx, id, nonce, subject, details)
+}
+
+func (s *floodStore) ReportAlert(ctx context.Context, id, nonce string, a gateway.Alert) (gateway.AlertReceipt, error) {
+	s.hold()
+	return s.MemoryStore.ReportAlert(ctx, id, nonce, a)
 }
 
 func newFloodStore() *floodStore {
@@ -653,4 +662,456 @@ func TestPGStuckEnrolmentsOfOneClinicDoNotHoldUpAnother(t *testing.T) {
 		t.Fatalf("enrolment with the same token after the lock was released: %v %+v", err, a)
 	}
 	f.auditIntact(t)
+}
+
+// madeUpToken is a token of the shape the product issues that nobody issued.
+func madeUpToken(n int) string { return fmt.Sprintf("enr_%032d", n) }
+
+// overTheLimit starts a gateway on store whose one enrolment request per
+// hour and address has been used up.
+func overTheLimit(t *testing.T, store gateway.Store) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(gateway.NewServerWith(store, gateway.Limits{EnrolPerAddress: 1, EnrolWindow: time.Hour}).Handler())
+	t.Cleanup(srv.Close)
+	id, _ := agent.NewIdentity()
+	if a, err := postSigned(srv.URL, "/v1/enrol", id, enrolBody(t, id, madeUpToken(0))); err != nil || a.status != http.StatusUnauthorized {
+		t.Fatalf("using the allowance up: %v, %d", err, a.status)
+	}
+	return srv
+}
+
+// The reviewer's slow senders: connections from an address over its limit
+// send a request head and then stall in the body. Before, each took one of
+// the two places for look-ups before its body was read and kept it for the
+// server's ReadTimeout (30 s), so two of them answered every real enrolment
+// from that address with 429. Now the body is read first, holding no place,
+// and has to arrive within two seconds.
+func TestStalledBodiesBeyondTheLimitHoldNoPlace(t *testing.T) {
+	store := gateway.NewMemoryStore()
+	srv := overTheLimit(t, store)
+	const stalled = 6
+	answers := make(chan string, stalled)
+	for i := 0; i < stalled; i++ {
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		fmt.Fprintf(conn, "POST /v1/enrol HTTP/1.1\r\nHost: gateway\r\nContent-Type: application/json\r\nContent-Length: 2000\r\n\r\n{")
+		go func() {
+			conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			start := time.Now()
+			line, err := bufio.NewReader(conn).ReadString('\n')
+			answers <- fmt.Sprintf("%s after %d s (%v)", strings.TrimSpace(line), time.Since(start).Round(time.Second)/time.Second, err)
+		}()
+	}
+	time.Sleep(200 * time.Millisecond) // every stalled request is in its handler
+	for i := 0; i < 3; i++ {
+		id, _ := agent.NewIdentity()
+		a, err := postSigned(srv.URL, "/v1/enrol", id, enrolBody(t, id, store.IssueToken("clinic-a", time.Hour, time.Now())))
+		if err != nil || a.status != http.StatusCreated || a.took > time.Second {
+			t.Fatalf("real enrolment %d beside %d stalled bodies: %v, %d after %v; want 201 at once", i, stalled, err, a.status, a.took)
+		}
+	}
+	// The stalled senders are let go after two seconds, not after the
+	// server's read timeout (this test server has none at all).
+	for i := 0; i < stalled; i++ {
+		if got := <-answers; got != "HTTP/1.1 429 Too Many Requests after 2 s (<nil>)" {
+			t.Fatalf("stalled sender %d: %s; want the 429 after 2 s", i, got)
+		}
+	}
+}
+
+// lagStore is a MemoryStore whose token look-ups take lag each, as they do
+// against a database that is not on the same machine. Like the Postgres
+// store it answers many look-ups in one round trip.
+type lagStore struct {
+	*gateway.MemoryStore
+	lag     time.Duration
+	lookups atomic.Int64
+	trips   atomic.Int64
+}
+
+func (s *lagStore) EnrolClinic(ctx context.Context, token string, key ed25519.PublicKey) (string, error) {
+	s.lookups.Add(1)
+	s.trips.Add(1)
+	time.Sleep(s.lag)
+	return s.MemoryStore.EnrolClinic(ctx, token, key)
+}
+
+func (s *lagStore) EnrolClinics(ctx context.Context, lookups []gateway.EnrolLookup) ([]string, error) {
+	s.lookups.Add(int64(len(lookups)))
+	s.trips.Add(1)
+	time.Sleep(s.lag)
+	out := make([]string, len(lookups))
+	for i, l := range lookups {
+		out[i], _ = s.MemoryStore.EnrolClinic(ctx, l.Token, l.Key)
+	}
+	return out, nil
+}
+
+// oneAtATimeStore hides EnrolClinics: the lane as it was, one look-up a
+// round trip.
+type oneAtATimeStore struct{ gateway.Store }
+
+// signedEnrolment is an enrolment request ready to send.
+type signedEnrolment struct {
+	body    []byte
+	ts, sig string
+}
+
+func signEnrolment(t *testing.T, token string) signedEnrolment {
+	t.Helper()
+	id, _ := agent.NewIdentity()
+	body := enrolBody(t, id, token)
+	ts, sig := protocol.Sign(ed25519.PrivateKey(id.PrivateKey), "", http.MethodPost, "/v1/enrol", body, time.Now())
+	return signedEnrolment{body, ts, sig}
+}
+
+func (e signedEnrolment) send(client *http.Client, url string) (int, string, string, error) {
+	req, _ := http.NewRequest(http.MethodPost, url+"/v1/enrol", bytes.NewReader(e.body))
+	req.Header.Set(protocol.HeaderTimestamp, e.ts)
+	req.Header.Set(protocol.HeaderSignature, e.sig)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", "", err
+	}
+	defer resp.Body.Close()
+	text, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header.Get("Retry-After"), string(text), nil
+}
+
+// The reviewer's flood against a database 100 ms away: 80 callers behind one
+// address keep sending signed enrolments with made-up tokens. Before, the
+// lane did two look-ups per round trip (20 a second here), every request
+// waited its two seconds, and a real enrolment was answered 429 with the
+// rest. Now up to 64 look-ups share a round trip, so the queue does not
+// build and the real enrolment is served in a few round trips.
+func TestAFloodBeyondTheLimitDoesNotStarveLiveTokens(t *testing.T) {
+	store := &lagStore{MemoryStore: gateway.NewMemoryStore(), lag: 100 * time.Millisecond}
+	srv := overTheLimit(t, store)
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 100}, Timeout: 30 * time.Second}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var flooded atomic.Int64
+	for w := 0; w < 80; w++ {
+		e := signEnrolment(t, madeUpToken(w+1))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if status, _, _, err := e.send(client, srv.URL); err == nil && status == http.StatusTooManyRequests {
+					flooded.Add(1)
+				}
+			}
+		}()
+	}
+	defer wg.Wait()
+	defer close(stop)
+	time.Sleep(500 * time.Millisecond) // the flood is under way
+	for i := 0; i < 5; i++ {
+		id, _ := agent.NewIdentity()
+		a, err := postSigned(srv.URL, "/v1/enrol", id, enrolBody(t, id, store.IssueToken("clinic-a", time.Hour, time.Now())))
+		if err != nil || a.status != http.StatusCreated || a.took > 1500*time.Millisecond {
+			t.Fatalf("real enrolment %d during the flood: %v, %d after %v; want 201", i, err, a.status, a.took)
+		}
+	}
+	if flooded.Load() == 0 {
+		t.Fatal("the flood was not run")
+	}
+	t.Logf("%d flood requests answered 429; %d look-ups in %d round trips", flooded.Load(), store.lookups.Load(), store.trips.Load())
+}
+
+// Beyond the limit the database is asked only about a whole, signed
+// enrolment with a token of the product's shape, and every refusal reads the
+// same. Before, an unsigned request had its token looked up, and went on to
+// "401 not signed" if the token was live and to 429 if it was not: anybody
+// could ask whether a token was live.
+func TestBeyondTheLimitOnlyASignedRequestHasItsTokenLookedAt(t *testing.T) {
+	store := &lagStore{MemoryStore: gateway.NewMemoryStore()}
+	srv := overTheLimit(t, &oneAtATimeStore{store})
+	live := store.IssueToken("clinic-a", time.Hour, time.Now())
+	client := &http.Client{Timeout: 30 * time.Second}
+	type answer struct {
+		status      int
+		retry, body string
+	}
+	ask := func(e signedEnrolment) answer {
+		t.Helper()
+		status, retry, body, err := e.send(client, srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return answer{status, retry, body}
+	}
+	before := store.lookups.Load()
+	unsigned := signEnrolment(t, live)
+	unsigned.sig = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	stale := signEnrolment(t, live)
+	stale.ts = strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10)
+	noPlatform := signEnrolment(t, live)
+	noPlatform.body = bytes.Replace(noPlatform.body, []byte(`"windows"`), []byte(`"amiga"`), 1)
+	refusals := map[string]answer{
+		"live token, forged signature":   ask(unsigned),
+		"live token, old timestamp":      ask(stale),
+		"live token, body changed":       ask(noPlatform),
+		"token of another shape, signed": ask(signEnrolment(t, "enr_made_up")),
+		"token too long, signed":         ask(signEnrolment(t, live+"A")),
+		"not JSON":                       ask(signedEnrolment{body: []byte("{")}),
+	}
+	if n := store.lookups.Load() - before; n != 0 {
+		t.Fatalf("%d token look-ups for requests that could not be enrolments; want none", n)
+	}
+	refusals["made-up token, signed"] = ask(signEnrolment(t, madeUpToken(7)))
+	if n := store.lookups.Load() - before; n != 1 {
+		t.Fatalf("%d look-ups for one signed request with a made-up token; want 1", n)
+	}
+	want := refusals["made-up token, signed"]
+	if want.status != http.StatusTooManyRequests || want.retry == "" {
+		t.Fatalf("made-up token beyond the limit: %+v; want 429 with Retry-After", want)
+	}
+	for name, got := range refusals {
+		if got != want {
+			t.Errorf("%s: answered %+v, but a made-up token is answered %+v", name, got, want)
+		}
+	}
+	// The live token was not used up by any of that, and enrols with one
+	// look-up, not two.
+	before = store.lookups.Load()
+	if got := ask(signEnrolment(t, live)); got.status != http.StatusCreated {
+		t.Fatalf("the live token, signed: %+v; want 201", got)
+	}
+	if n := store.lookups.Load() - before; n != 1 {
+		t.Fatalf("%d look-ups for one enrolment beyond the limit; want 1", n)
+	}
+}
+
+// Through Postgres: the look-up of many tokens in one statement agrees with
+// the look-up of each, and a flood of signed made-up tokens from an address
+// over its limit leaves enrolments with live tokens served.
+func TestPGLookupsBeyondTheLimitShareARoundTrip(t *testing.T) {
+	f := setupPGWith(t, 0, gateway.PGOptions{}, gateway.Limits{EnrolPerAddress: 1, EnrolWindow: time.Hour})
+	ctx := context.Background()
+	store, err := gateway.NewPGStore(ctx, f.dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	key := func() ed25519.PublicKey { id, _ := agent.NewIdentity(); return pubOf(id) }
+	fresh, used, expired := madeUpToken(1001), madeUpToken(1002), madeUpToken(1003)
+	f.issueToken(t, fresh, "1 hour")
+	f.issueToken(t, used, "1 hour")
+	f.issueToken(t, expired, "-1 minute")
+	owner := key()
+	if _, err := store.Enrol(ctx, used, gateway.Device{Hostname: "pc", Platform: "windows", PublicKey: owner}); err != nil {
+		t.Fatal(err)
+	}
+	lookups := []gateway.EnrolLookup{
+		{Token: madeUpToken(1), Key: key()}, {Token: fresh, Key: key()}, {Token: used, Key: owner},
+		{Token: used, Key: key()}, {Token: expired, Key: key()}, {Token: "", Key: key()}, {Token: fresh, Key: key()},
+	}
+	for i := 0; i < 200; i++ {
+		lookups = append(lookups, gateway.EnrolLookup{Token: madeUpToken(2000 + i), Key: key()})
+	}
+	got, err := store.EnrolClinics(ctx, lookups)
+	if err != nil || len(got) != len(lookups) {
+		t.Fatalf("EnrolClinics: %d answers, %v", len(got), err)
+	}
+	for i, l := range lookups {
+		one, err := store.EnrolClinic(ctx, l.Token, l.Key)
+		if err != nil && !errors.Is(err, gateway.ErrTokenInvalid) {
+			t.Fatal(err)
+		}
+		if got[i] != one {
+			t.Errorf("look-up %d: in a batch %q, alone %q", i, got[i], one)
+		}
+	}
+	if got[1] != f.clinic || got[2] != f.clinic || got[0] != "" || got[3] != "" || got[4] != "" {
+		t.Fatalf("answers %q; want the clinic for the fresh token and the used one with its key only", got[:7])
+	}
+	if none, err := store.EnrolClinics(ctx, nil); err != nil || len(none) != 0 {
+		t.Fatalf("no look-ups: %v, %v", none, err)
+	}
+
+	// Over HTTP, beyond the limit, during a flood.
+	if a, err := postSigned(f.url, "/v1/enrol", &agent.Identity{PrivateKey: mustIdentity(t).PrivateKey}, []byte("{}")); err != nil || a.status != http.StatusBadRequest {
+		t.Fatalf("using the allowance up: %v, %d", err, a.status)
+	}
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64}, Timeout: 30 * time.Second}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var flooded atomic.Int64
+	for w := 0; w < 48; w++ {
+		e := signEnrolment(t, madeUpToken(5000+w))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if status, _, _, err := e.send(client, f.url); err == nil && status == http.StatusTooManyRequests {
+					flooded.Add(1)
+				}
+			}
+		}()
+	}
+	time.Sleep(300 * time.Millisecond)
+	for i := 0; i < 20; i++ {
+		token := madeUpToken(9000 + i)
+		f.issueToken(t, token, "1 hour")
+		id := mustIdentity(t)
+		a, err := postSigned(f.url, "/v1/enrol", id, enrolBody(t, id, token))
+		if err != nil || a.status != http.StatusCreated || a.took > time.Second {
+			t.Fatalf("real enrolment %d during the flood: %v, %d after %v; want 201", i, err, a.status, a.took)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if flooded.Load() == 0 {
+		t.Fatal("the flood was not run")
+	}
+	// The flood wrote nothing: one audit entry per enrolment and no other.
+	if n := f.count(t, "select count(*) from audit_log where event <> 'device.enrolled'"); n != 0 {
+		t.Fatalf("%d unexpected audit entries", n)
+	}
+	if n := f.count(t, "select count(*) from audit_log where event = 'device.enrolled'"); n != 21 {
+		t.Fatalf("%d enrolments audited, want 21", n)
+	}
+	f.auditIntact(t)
+	t.Logf("%d flood requests answered 429", flooded.Load())
+}
+
+func mustIdentity(t *testing.T) *agent.Identity {
+	t.Helper()
+	id, err := agent.NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// The reviewer's replay over HTTP: one signed enrolment with a made-up
+// token, sent again and again from an address over its limit. Before, each
+// copy was a look-up in the database (400 here). Now the copies in flight
+// share one look-up, and once it is refused the copies that follow are
+// answered from memory, with the same 429 as every other refusal.
+func TestAReplayedRequestBeyondTheLimitIsLookedUpOnce(t *testing.T) {
+	store := &lagStore{MemoryStore: gateway.NewMemoryStore(), lag: 50 * time.Millisecond}
+	srv := overTheLimit(t, store)
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 100}, Timeout: 30 * time.Second}
+	replay := signEnrolment(t, madeUpToken(31))
+	before := store.lookups.Load()
+	var wg sync.WaitGroup
+	var wrong atomic.Int64
+	for w := 0; w < 40; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				if status, retry, _, err := replay.send(client, srv.URL); err != nil || status != http.StatusTooManyRequests || retry == "" {
+					wrong.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if wrong.Load() != 0 {
+		t.Fatalf("%d of 400 replays were not answered 429 with Retry-After", wrong.Load())
+	}
+	if n := store.lookups.Load() - before; n != 1 {
+		t.Fatalf("%d look-ups for 400 copies of one request; want 1", n)
+	}
+	// The same refusal for the same question unsigned: nothing new is learnt
+	// from the memory of refusals.
+	forged := replay
+	forged.sig = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	s1, r1, b1, _ := replay.send(client, srv.URL)
+	s2, r2, b2, _ := forged.send(client, srv.URL)
+	if s1 != s2 || r1 != r2 || b1 != b2 || s1 != http.StatusTooManyRequests {
+		t.Fatalf("signed replay %d %q %q, forged %d %q %q; want the same 429", s1, r1, b1, s2, r2, b2)
+	}
+	// A real enrolment is served meanwhile, by one look-up of its own.
+	id, _ := agent.NewIdentity()
+	a, err := postSigned(srv.URL, "/v1/enrol", id, enrolBody(t, id, store.IssueToken("clinic-a", time.Hour, time.Now())))
+	if err != nil || a.status != http.StatusCreated {
+		t.Fatalf("real enrolment after the replays: %v, %d; want 201", err, a.status)
+	}
+	if n := store.lookups.Load() - before; n != 2 {
+		t.Fatalf("%d look-ups in all; want 2", n)
+	}
+}
+
+// The reviewer's flood of never-repeated signed requests, through the
+// handler: one address over its limit sends 200 different questions at once
+// while the database takes 0.8 seconds to answer. Before, they all took places
+// in the one queue (and 2,000 connections filled it, so that an enrolment
+// from another address over its own limit was answered 429). Now the
+// address has 128 places, waiting or being asked: its further questions are
+// answered 429 at once, and the other address's enrolment is queued and
+// served.
+func TestAFloodFromOneAddressLeavesTheLaneToOtherAddresses(t *testing.T) {
+	store := &lagStore{MemoryStore: gateway.NewMemoryStore(), lag: 800 * time.Millisecond}
+	proxies, err := gateway.ParseTrustedProxies("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(gateway.NewServerWith(store,
+		gateway.Limits{EnrolPerAddress: 1, EnrolWindow: time.Hour, TrustedProxies: proxies}).Handler())
+	t.Cleanup(srv.Close)
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 300}, Timeout: 30 * time.Second}
+	const flooder, other = "203.0.113.7", "203.0.113.8"
+	send := func(from string, e signedEnrolment) (int, time.Duration) {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/enrol", bytes.NewReader(e.body))
+		req.Header.Set(protocol.HeaderTimestamp, e.ts)
+		req.Header.Set(protocol.HeaderSignature, e.sig)
+		req.Header.Set("X-Forwarded-For", from)
+		start := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, time.Since(start)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode, time.Since(start)
+	}
+	// Both addresses use their allowance up.
+	for _, from := range []string{flooder, other} {
+		if status, _ := send(from, signEnrolment(t, madeUpToken(0))); status != http.StatusUnauthorized {
+			t.Fatalf("using the allowance of %s up: %d", from, status)
+		}
+	}
+	const share, extra = 128, 72
+	flood := make([]signedEnrolment, share+extra)
+	for i := range flood {
+		flood[i] = signEnrolment(t, madeUpToken(1000+i))
+	}
+	var wg sync.WaitGroup
+	var atOnce atomic.Int64
+	for _, e := range flood {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if status, took := send(flooder, e); status == http.StatusTooManyRequests && took < 600*time.Millisecond {
+				atOnce.Add(1)
+			}
+		}()
+	}
+	time.Sleep(300 * time.Millisecond) // the flood holds its share; its look-ups have not returned
+	if status, took := send(other, signEnrolment(t, store.IssueToken("clinic-a", time.Hour, time.Now()))); status != http.StatusCreated {
+		t.Fatalf("an enrolment from another address during the flood: %d after %v; want 201", status, took)
+	}
+	wg.Wait()
+	// Those beyond the share were refused before any look-up returned. (A
+	// few of the 200 may arrive after the first look-ups took their batch.)
+	if n := atOnce.Load(); n < extra-8 || n > extra {
+		t.Fatalf("%d of the flood's requests were answered 429 at once; want about %d, those beyond its share of %d", n, extra, share)
+	}
 }

@@ -35,6 +35,8 @@ var (
 	ErrTicketRate    = errors.New("device has opened too many tickets")
 	ErrTicketInvalid = errors.New("ticket subject or details not acceptable")
 	ErrNonceInvalid  = errors.New("nonce not acceptable")
+	ErrAlertInvalid  = errors.New("alert kind, severity, dedup key or detail not acceptable")
+	ErrAlertRate     = errors.New("device has reported too many alerts")
 	// ErrBusy: the request could not be taken now: it found no place or no
 	// database connection before the request's deadline, a lock wait or the
 	// statement timeout ran out, a deadlock was not cleared by retrying, or
@@ -46,6 +48,45 @@ var (
 // DefaultTicketsPerHour is how many tickets one device may open in any hour
 // unless platform_settings says otherwise.
 const DefaultTicketsPerHour = 5
+
+// DefaultAlertsPerHour is how many alert reports, repeats included, one device
+// may make in an hour on its general allowance unless platform_settings says
+// otherwise.
+const DefaultAlertsPerHour = 30
+
+// DefaultUrgentAlertsPerHour is the device's second allowance, for urgent
+// reports only: those at high or critical that make a new alert or raise an
+// existing alert's severity. Reports that lead to nothing therefore cannot
+// use up the room of one that may lead to an isolation. An urgent report
+// takes a general place once this allowance is used up, so a device is
+// bounded by the sum of the two.
+const DefaultUrgentAlertsPerHour = 10
+
+// AlertDedupWindow is how long after an alert was created a report with the
+// same kind and dedup key from the same device counts as a repeat of it.
+const AlertDedupWindow = time.Hour
+
+// Alert is what a device reports. Every member is the device's claim.
+type Alert struct {
+	Kind     string
+	Severity string
+	DedupKey string
+	Detail   map[string]string
+}
+
+// AlertReceipt is what the gateway learns about an alert it recorded.
+type AlertReceipt struct {
+	ID string
+	// Repeat: the report was counted on an alert the device had already raised.
+	Repeat bool
+	// Count is how often the device has reported this alert, this report included.
+	Count int
+}
+
+// ValidAlert reports whether an alert may be stored; see protocol.ValidAlert.
+func ValidAlert(a Alert) bool {
+	return protocol.ValidAlert(a.Kind, a.Severity, a.DedupKey, a.Detail)
+}
 
 // Ticket is what the gateway learns about a ticket it opened.
 type Ticket struct {
@@ -121,6 +162,20 @@ type Store interface {
 	// nothing and does not use up its nonce. Opening a ticket is not a
 	// check-in: it hands over no commands and does not move last-seen.
 	OpenTicket(ctx context.Context, deviceID, nonce, subject, details string) (Ticket, error)
+	// ReportAlert records an alert for the device that sent it, in that
+	// device's clinic; a device cannot name another. A report with the kind
+	// and dedup key of an alert the device raised within AlertDedupWindow
+	// (and that nobody has dismissed or closed) is counted on that alert,
+	// whose severity rises to the higher of the two and whose detail stays
+	// as first reported; the detail of the latest such report is kept
+	// beside it. Checks run in this order in every store: the nonce
+	// (ErrNonceInvalid), the alert (ErrAlertInvalid), the device
+	// (ErrDeviceUnknown), replay (ErrReplay; the nonce shares the check-ins'
+	// replay window), then the hourly limit per device (ErrAlertRate): two
+	// allowances, see DefaultUrgentAlertsPerHour. A refused request stores nothing and does not use up
+	// its nonce. Reporting an alert is not a check-in. The store decides
+	// nothing from the alert: what an alert leads to is the API's business.
+	ReportAlert(ctx context.Context, deviceID, nonce string, a Alert) (AlertReceipt, error)
 }
 
 // ValidResultStatus reports whether s is a status a device may report.
@@ -178,6 +233,10 @@ type MemoryStore struct {
 	MinCheckinInterval time.Duration
 	// TicketsPerHour mirrors platform_settings.agent_tickets_per_hour.
 	TicketsPerHour int
+	// AlertsPerHour mirrors platform_settings.agent_alerts_per_hour.
+	AlertsPerHour int
+	// UrgentAlertsPerHour mirrors platform_settings.agent_urgent_alerts_per_hour.
+	UrgentAlertsPerHour int
 
 	mu       sync.Mutex
 	tokens   map[string]*tokenRecord // keyed by token hash; raw tokens are never stored
@@ -188,6 +247,20 @@ type MemoryStore struct {
 	isolated map[string]bool
 	tickets  map[string][]StoredTicket // per device
 	numbers  map[string]int            // last ticket number per clinic
+	alerts   map[string][]*StoredAlert // per device
+}
+
+// StoredAlert is an alert as MemoryStore keeps it.
+type StoredAlert struct {
+	ID string
+	Alert
+	Count int
+	// LastDetail is the detail of the latest repeat; nil until there is one.
+	LastDetail map[string]string
+	// Urgent is how many of those reports drew on the urgent allowance.
+	Urgent       int
+	CreatedAt    time.Time
+	LastReported time.Time
 }
 
 // StoredTicket is a ticket as MemoryStore keeps it.
@@ -200,16 +273,19 @@ type StoredTicket struct {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		Now:            time.Now,
-		TicketsPerHour: DefaultTicketsPerHour,
-		tickets:        map[string][]StoredTicket{},
-		numbers:        map[string]int{},
-		tokens:         map[string]*tokenRecord{},
-		devices:        map[string]Device{},
-		nonces:         map[string]time.Time{},
-		commands:       map[string][]*pendingCommand{},
-		facts:          map[string]map[string]json.RawMessage{},
-		isolated:       map[string]bool{},
+		Now:                 time.Now,
+		TicketsPerHour:      DefaultTicketsPerHour,
+		AlertsPerHour:       DefaultAlertsPerHour,
+		UrgentAlertsPerHour: DefaultUrgentAlertsPerHour,
+		alerts:              map[string][]*StoredAlert{},
+		tickets:             map[string][]StoredTicket{},
+		numbers:             map[string]int{},
+		tokens:              map[string]*tokenRecord{},
+		devices:             map[string]Device{},
+		nonces:              map[string]time.Time{},
+		commands:            map[string][]*pendingCommand{},
+		facts:               map[string]map[string]json.RawMessage{},
+		isolated:            map[string]bool{},
 	}
 }
 
@@ -419,6 +495,97 @@ func (s *MemoryStore) Tickets(deviceID string) []StoredTicket {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]StoredTicket(nil), s.tickets[deviceID]...)
+}
+
+var severityRank = map[string]int{
+	protocol.SeverityLow: 1, protocol.SeverityMedium: 2, protocol.SeverityHigh: 3, protocol.SeverityCritical: 4,
+}
+
+func (s *MemoryStore) ReportAlert(_ context.Context, deviceID, nonce string, a Alert) (AlertReceipt, error) {
+	if !protocol.ValidNonce(nonce) {
+		return AlertReceipt{}, ErrNonceInvalid
+	}
+	if !ValidAlert(a) {
+		return AlertReceipt{}, ErrAlertInvalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.devices[deviceID]; !ok {
+		return AlertReceipt{}, ErrDeviceUnknown
+	}
+	now := s.Now()
+	// As in the database, a refused request does not use up its nonce.
+	if seen, dup := s.nonces[deviceID+"/"+nonce]; dup && now.Sub(seen) <= 3*protocol.MaxClockSkew {
+		return AlertReceipt{}, ErrReplay
+	}
+	// The newest alert with this kind and key, if it is young enough. (The
+	// database also starts a new alert when that one is contained and its
+	// device has been released; this store has no contained alerts.)
+	var existing *StoredAlert
+	for i := len(s.alerts[deviceID]) - 1; i >= 0; i-- {
+		st := s.alerts[deviceID][i]
+		if st.Kind == a.Kind && st.DedupKey == a.DedupKey && now.Sub(st.CreatedAt) < AlertDedupWindow {
+			existing = st
+			break
+		}
+	}
+	// As gateway_report_alert counts, over the device's alerts that were last
+	// reported within the hour. A report at high or critical that makes a new
+	// alert or raises one's severity is urgent and has an allowance of its
+	// own; when that is used up it takes a general place like any other.
+	urgent := severityRank[a.Severity] >= severityRank[protocol.SeverityHigh] &&
+		(existing == nil || severityRank[a.Severity] > severityRank[existing.Severity])
+	recent, recentUrgent := 0, 0
+	for _, st := range s.alerts[deviceID] {
+		if now.Sub(st.LastReported) < time.Hour {
+			recent += st.Count - st.Urgent
+			recentUrgent += st.Urgent
+		}
+	}
+	if urgent && recentUrgent >= s.UrgentAlertsPerHour {
+		urgent = false
+	}
+	if !urgent && recent >= s.AlertsPerHour {
+		return AlertReceipt{}, ErrAlertRate
+	}
+	s.freshNonce(deviceID, nonce, now)
+	if existing != nil {
+		existing.Count++
+		if urgent {
+			existing.Urgent++
+		}
+		existing.LastReported = now
+		existing.LastDetail = map[string]string{}
+		for k, v := range a.Detail {
+			existing.LastDetail[k] = v
+		}
+		if severityRank[a.Severity] > severityRank[existing.Severity] {
+			existing.Severity = a.Severity
+		}
+		return AlertReceipt{ID: existing.ID, Repeat: true, Count: existing.Count}, nil
+	}
+	detail := map[string]string{}
+	for k, v := range a.Detail {
+		detail[k] = v
+	}
+	st := &StoredAlert{ID: randomID("alr_"), Alert: a, Count: 1, CreatedAt: now, LastReported: now}
+	if urgent {
+		st.Urgent = 1
+	}
+	st.Detail = detail
+	s.alerts[deviceID] = append(s.alerts[deviceID], st)
+	return AlertReceipt{ID: st.ID, Count: 1}, nil
+}
+
+// Alerts returns the alerts a device has raised, oldest first.
+func (s *MemoryStore) Alerts(deviceID string) []StoredAlert {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]StoredAlert, 0, len(s.alerts[deviceID]))
+	for _, st := range s.alerts[deviceID] {
+		out = append(out, *st)
+	}
+	return out
 }
 
 // QueueCommand adds a command for a device to collect at its next check-in.

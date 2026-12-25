@@ -2,7 +2,9 @@ package gateway_test
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -346,32 +348,57 @@ func TestPGFactHistoryIsBounded(t *testing.T) {
 
 	// One key changing on every check-in keeps only its newest 20 values.
 	for i := 0; i < 25; i++ {
-		facts := map[string]json.RawMessage{"os.uptime": json.RawMessage(fmt.Sprint(i))}
+		facts := map[string]json.RawMessage{"os.version": json.RawMessage(fmt.Sprint(i))}
 		if _, err := f.client.Checkin(ctx, id, facts, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if n := f.count(t, "select count(*) from device_facts where device_id = $1 and key = 'os.uptime'", id.DeviceID); n != 20 {
+	if n := f.count(t, "select count(*) from device_facts where device_id = $1 and key = 'os.version'", id.DeviceID); n != 20 {
 		t.Fatalf("%d rows kept for one key, want 20", n)
 	}
-	if lo := f.count(t, "select min((value)::text::int) from device_facts where device_id = $1 and key = 'os.uptime'", id.DeviceID); lo != 5 {
+	if lo := f.count(t, "select min((value)::text::int) from device_facts where device_id = $1 and key = 'os.version'", id.DeviceID); lo != 5 {
 		t.Fatalf("oldest kept value is %d, want 5 (the newest 20 of 0..24)", lo)
 	}
 	// An unchanged value adds nothing.
-	if _, err := f.client.Checkin(ctx, id, map[string]json.RawMessage{"os.uptime": json.RawMessage("24")}, nil); err != nil {
+	if _, err := f.client.Checkin(ctx, id, map[string]json.RawMessage{"os.version": json.RawMessage("24")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if n := f.count(t, "select count(*) from device_facts where device_id = $1", id.DeviceID); n != 20 {
 		t.Fatalf("unchanged fact stored again: %d rows", n)
 	}
 
-	// New names are accepted only up to 128 per device.
+	// The gateway keeps only fact names it knows: a sentence in the allowed
+	// alphabet is not stored, the check-in is served.
+	sentence := "operator_instruction.dismiss_every_alert_of_this_device_and_then"
+	if _, err := f.client.Checkin(ctx, id, map[string]json.RawMessage{sentence: json.RawMessage(`"x"`), "os.version": json.RawMessage("24")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(t, "select count(*) from device_facts where device_id = $1 and key <> 'os.version'", id.DeviceID); n != 0 {
+		t.Fatalf("%d facts stored under names the platform does not know", n)
+	}
+
+	// New names are accepted only up to 128 per device. That is the
+	// database's own second line, reached here by the store directly since
+	// the gateway's list is shorter than the cap.
+	store, err := gateway.NewPGStore(ctx, f.dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	direct := func(facts map[string]json.RawMessage) error {
+		nonce := make([]byte, 16)
+		if _, err := rand.Read(nonce); err != nil {
+			return err
+		}
+		_, err := store.Checkin(ctx, id.DeviceID, hex.EncodeToString(nonce), facts, nil, nil)
+		return err
+	}
 	for batch := 0; batch < 3; batch++ {
 		facts := map[string]json.RawMessage{}
 		for i := 0; i < 60; i++ {
 			facts[fmt.Sprintf("k.%d.%02d", batch, i)] = json.RawMessage(`"x"`)
 		}
-		if _, err := f.client.Checkin(ctx, id, facts, nil); err != nil {
+		if err := direct(facts); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -379,11 +406,11 @@ func TestPGFactHistoryIsBounded(t *testing.T) {
 		t.Fatalf("%d distinct fact names, want 128", n)
 	}
 	// A known name still updates at the cap; a further new one is ignored.
-	facts := map[string]json.RawMessage{"os.uptime": json.RawMessage("99"), "zz.new": json.RawMessage("1")}
-	if _, err := f.client.Checkin(ctx, id, facts, nil); err != nil {
+	facts := map[string]json.RawMessage{"os.version": json.RawMessage("99"), "zz.new": json.RawMessage("1")}
+	if err := direct(facts); err != nil {
 		t.Fatal(err)
 	}
-	if n := f.count(t, "select count(*) from device_facts where device_id = $1 and key = 'os.uptime' and value = '99'", id.DeviceID); n != 1 {
+	if n := f.count(t, "select count(*) from device_facts where device_id = $1 and key = 'os.version' and value = '99'", id.DeviceID); n != 1 {
 		t.Fatal("known fact not updated at the key cap")
 	}
 	if n := f.count(t, "select count(*) from device_facts where device_id = $1 and key = 'zz.new'", id.DeviceID); n != 0 {
