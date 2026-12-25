@@ -17,6 +17,10 @@
 -- read the device or the token without a lock. The API's audited
 -- transactions follow the same order. See ADR 0008.
 --
+-- gateway_enrol_clinic (section 7) only reads. The gateway calls it before an
+-- enrolment waits for anything, to learn the clinic and to refuse a token
+-- that gateway_enrol would refuse.
+--
 -- None of these functions sets a lock timeout. The gateway sets lock_timeout
 -- and statement_timeout on its sessions (services/gateway/pgstore.go), and
 -- the API sets them in each transaction.
@@ -839,3 +843,25 @@ begin
             jsonb_build_object('device_id', v_device, 'hostname', p_hostname, 'platform', p_platform));
   return v_device;
 end $$;
+
+-- 7. Which clinic an enrolment goes to -----------------------------------------------
+-- The clinic gateway_enrol would enrol into with this token and key, or null
+-- where it would return null: the token is unknown, has expired, or was used
+-- by a device with another key. A plain read: no lock, nothing written, no
+-- audit entry. The gateway calls it first, so that a request with a bad token
+-- is refused without waiting for anything and a good one waits with the
+-- other requests of its own clinic. gateway_enrol decides again under the
+-- audit lock; this answer can be out of date by then.
+create function gateway_enrol_clinic(p_token_hash bytea, p_public_key bytea) returns uuid
+  language sql stable security definer set search_path = pg_catalog, public, pg_temp
+  as $$
+  select t.clinic_id
+    from public.enrolment_tokens t
+    where t.token_hash = p_token_hash and t.expires_at > now()
+      and (t.used_at is null
+           or exists (select 1 from public.devices d
+                      where d.id = t.device_id and d.clinic_id = t.clinic_id
+                        and d.public_key = p_public_key))
+$$;
+revoke all on function gateway_enrol_clinic(bytea, bytea) from public;
+grant execute on function gateway_enrol_clinic(bytea, bytea) to cyreva_gateway;

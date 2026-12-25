@@ -19,7 +19,7 @@ import (
 )
 
 // PGStore talks to Postgres as the cyreva_gateway role, which has no table
-// access: it can only call the four gateway_* functions.
+// access: it can only call the gateway_* functions.
 //
 // SET ROLE is not a boundary: the session can RESET ROLE back to its login.
 // So the login itself must be powerless: either cyreva_gateway, or a
@@ -31,6 +31,13 @@ type PGStore struct {
 
 // PGOptions bounds how long one gateway call may hold a pooled connection.
 // The zero value means the defaults.
+//
+// These two are the only things that end a call once it has been sent. The
+// request's deadline is used while waiting for a connection and is then set
+// aside (see sent): giving up a running call would not stop it reliably, and
+// it could commit after the device had been told that nothing was written.
+// Each gateway function is one statement, so StatementTimeout bounds the
+// whole call.
 type PGOptions struct {
 	// LockTimeout is how long a call waits for any one lock, in practice the
 	// clinic's audit lock, before Postgres ends it with 55P03 and the gateway
@@ -146,12 +153,47 @@ func (s *PGStore) RequireRestrictedLogin(ctx context.Context, allowPrivileged bo
 	return nil
 }
 
+// sent runs fn on a pooled connection. Waiting for the connection ends with
+// ctx (ErrBusy: nothing was sent). fn itself gets a context that carries
+// ctx's values but not its deadline or cancellation, so a call that Postgres
+// has received is waited for until Postgres answers. What ends it then is
+// lock_timeout, statement_timeout or the loss of the connection.
+func (s *PGStore) sent(ctx context.Context, fn func(ctx context.Context, c *pgxpool.Conn) error) error {
+	c, err := s.pool.Acquire(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ErrBusy
+		}
+		return err
+	}
+	defer c.Release()
+	return fn(context.WithoutCancel(ctx), c)
+}
+
+func (s *PGStore) EnrolClinic(ctx context.Context, token string, key ed25519.PublicKey) (string, error) {
+	var clinic *string
+	err := s.pool.QueryRow(ctx, "select gateway_enrol_clinic($1, $2)::text", hashToken(token), []byte(key)).Scan(&clinic)
+	if err != nil {
+		// A read: giving it up at the deadline leaves nothing behind.
+		if ctx.Err() != nil {
+			return "", ErrBusy
+		}
+		return "", mapCheckinError(err)
+	}
+	if clinic == nil {
+		return "", ErrTokenInvalid
+	}
+	return *clinic, nil
+}
+
 func (s *PGStore) Enrol(ctx context.Context, token string, d Device) (string, error) {
 	var id *string
 	err := againAfterDeadlock(ctx, func() error {
 		id = nil
-		return s.pool.QueryRow(ctx, "select gateway_enrol($1, $2, $3, $4)::text",
-			hashToken(token), d.Hostname, d.Platform, []byte(d.PublicKey)).Scan(&id)
+		return s.sent(ctx, func(ctx context.Context, c *pgxpool.Conn) error {
+			return c.QueryRow(ctx, "select gateway_enrol($1, $2, $3, $4)::text",
+				hashToken(token), d.Hostname, d.Platform, []byte(d.PublicKey)).Scan(&id)
+		})
 	})
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -202,7 +244,8 @@ func againAfterDeadlock(ctx context.Context, fn func() error) error {
 		pause := time.Duration(attempt) * (20*time.Millisecond + rand.N(60*time.Millisecond))
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			// The victim was rolled back and nothing was sent since.
+			return ErrBusy
 		case <-time.After(pause):
 		}
 	}
@@ -241,25 +284,27 @@ func (s *PGStore) Checkin(ctx context.Context, deviceID, nonce string, facts map
 	var cmds []protocol.Command
 	err = againAfterDeadlock(ctx, func() error {
 		cmds = nil
-		rows, err := s.pool.Query(ctx,
-			"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb, $4::uuid[], $5::jsonb)",
-			deviceID, nonce, string(factsJSON), acks, string(resultsJSON))
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var c protocol.Command
-			var params []byte
-			if err := rows.Scan(&c.ID, &c.Action, &params); err != nil {
+		return s.sent(ctx, func(ctx context.Context, conn *pgxpool.Conn) error {
+			rows, err := conn.Query(ctx,
+				"select id::text, action, params from gateway_checkin($1, $2, $3::jsonb, $4::uuid[], $5::jsonb)",
+				deviceID, nonce, string(factsJSON), acks, string(resultsJSON))
+			if err != nil {
 				return err
 			}
-			if err := json.Unmarshal(params, &c.Params); err != nil {
-				return err
+			defer rows.Close()
+			for rows.Next() {
+				var c protocol.Command
+				var params []byte
+				if err := rows.Scan(&c.ID, &c.Action, &params); err != nil {
+					return err
+				}
+				if err := json.Unmarshal(params, &c.Params); err != nil {
+					return err
+				}
+				cmds = append(cmds, c)
 			}
-			cmds = append(cmds, c)
-		}
-		return rows.Err()
+			return rows.Err()
+		})
 	})
 	if err != nil {
 		return nil, mapCheckinError(err)
@@ -281,9 +326,11 @@ func (s *PGStore) OpenTicket(ctx context.Context, deviceID, nonce, subject, deta
 	}
 	var t Ticket
 	err := againAfterDeadlock(ctx, func() error {
-		return s.pool.QueryRow(ctx,
-			"select ticket_id::text, ticket_number from gateway_open_ticket($1, $2, $3, $4)",
-			deviceID, nonce, subject, details).Scan(&t.ID, &t.Number)
+		return s.sent(ctx, func(ctx context.Context, c *pgxpool.Conn) error {
+			return c.QueryRow(ctx,
+				"select ticket_id::text, ticket_number from gateway_open_ticket($1, $2, $3, $4)",
+				deviceID, nonce, subject, details).Scan(&t.ID, &t.Number)
+		})
 	})
 	if err != nil {
 		return Ticket{}, mapCheckinError(err)
@@ -309,12 +356,17 @@ func mapCheckinError(err error) error {
 			return ErrNonceInvalid
 		case "40P01", "55P03", "57014":
 			// Still a deadlock victim after every attempt, a lock wait that
-			// ran out, or the statement timeout.
+			// ran out, or the statement timeout. Postgres ended the
+			// statement and rolled it back: nothing was written.
 			return ErrBusy
 		}
 	}
-	if errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err) {
+	// Only reachable for a call that was not sent: a sent call runs without
+	// the request's deadline (see sent).
+	if errors.Is(err, context.DeadlineExceeded) {
 		return ErrBusy
 	}
+	// Anything else is not known to have written nothing (a lost connection
+	// can hide a commit), so it is not "busy": the gateway answers 500.
 	return err
 }

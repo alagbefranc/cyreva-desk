@@ -24,7 +24,7 @@ const device = { a: "", b: "" };
 
 // Stands for patient information typed into a ticket. It must never reach a
 // log line or the audit log.
-const PATIENT = "Jane Roe DOB 1970-01-01 chart 4471";
+const PATIENT = "Jane Roe DOB 1970-01-01 chart QX4471ZK";
 
 type Method = "GET" | "POST" | "PUT" | "PATCH";
 
@@ -873,7 +873,7 @@ describe("privacy", () => {
     // The failures were logged, with the error code and without the row.
     expect(lines.filter((l) => l.includes('"request failed"') && l.includes('"23514"'))).toHaveLength(1);
     expect(lines.length).toBeGreaterThan(20);
-    for (const text of ["Jane", "Roe", "1970", "4471", "FORCED-FAILURE", "Failing row"]) {
+    for (const text of ["Jane", "Roe DOB", "1970-01-01", "QX4471ZK", "FORCED-FAILURE", "Failing row"]) {
       expect(all.includes(text), text).toBe(false);
     }
     expect(all).not.toContain(t.mgrA);
@@ -902,7 +902,7 @@ describe("privacy", () => {
     ]);
     // Across the whole database and every test in this file.
     expect(await count("audit_log")).toBeGreaterThan(50);
-    expect(await count("audit_log where detail::text ~* 'jane|roe dob|chart 4471|printer|ignore all previous|it is broken|INTERNAL-'")).toBe(0);
+    expect(await count("audit_log where detail::text ~* 'jane|roe dob|chart QX4471ZK|printer|ignore all previous|it is broken|INTERNAL-'")).toBe(0);
     for (const c of [clinic.a, clinic.b]) {
       expect((await q<{ v: string | null }>("select audit_log_verify($1) as v", [c]))[0]!.v).toBeNull();
     }

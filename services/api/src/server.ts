@@ -16,8 +16,11 @@ const pool = new pg.Pool({ ...poolOptions, max: 10 });
 // Token lookups get their own connections so a burst of work for one clinic
 // cannot lock everyone else out.
 const authPool = new pg.Pool({ ...poolOptions, max: 3 });
-// Reserved for the kill switch.
-const controlPool = new pg.Pool({ ...poolOptions, max: 2 });
+// Reserved for the kill switch. One clinic uses at most two of these at a
+// time (see controlPool in app.ts), so two more are free for other clinics
+// while one clinic is stuck. Two stuck clinics fill it, and a third clinic's
+// kill switch then waits for a lock timeout (seconds, measured 2 to 4).
+const controlPool = new pg.Pool({ ...poolOptions, max: 4 });
 const pools = [pool, authPool, controlPool];
 
 /**
@@ -26,7 +29,9 @@ const pools = [pool, authPool, controlPool];
  *   M365_CLIENT_ID, and a certificate or secret (see @cyreva/m365)
  *   M365_REDIRECT_URI   this API's public callback address, HTTPS
  * Both steps of connecting (admin consent, then an administrator's sign-in)
- * come back to that one address.
+ * come back to that one address. The sign-in starts on this API's own page
+ * next to it (.../microsoft365/sign-in), which sets a cookie: the API has to
+ * be reached by browsers under the host of M365_REDIRECT_URI.
  */
 // One request to Microsoft from a route handler, retries included.
 const M365_CALL_BUDGET_MS = 20_000;
@@ -83,7 +88,8 @@ try {
 const app = buildApp(pool, {
   authPool,
   controlPool,
-  // No query string is ever logged: the Microsoft 365 callback's carries a sign-in code and a state.
+  // No query string and no header is ever logged: the Microsoft 365 routes carry a sign-in code, a
+  // state or a start token in the query, and a browser-binding cookie.
   logger: requestLogOptions,
   ...(m365 ? { m365 } : {}),
   ...(trustProxy !== undefined ? { trustProxy } : {}),

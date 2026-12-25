@@ -43,7 +43,8 @@ and commands cancelled by a kill switch
 if the device had already acted). For Microsoft 365:
 `integration.connect_started`, `integration.consent_received`,
 `integration.connect_refused`, `integration.verify_started`,
-`integration.verify_refused`, `integration.sign_in_verified`,
+`integration.sign_in_begun`, `integration.verify_refused`,
+`integration.sign_in_verified`,
 `integration.confirm_refused`, `integration.connected`,
 `integration.disconnected`, `integration.tenant_released`, each sync
 (`integration.synced`, counts only, or `integration.sync_failed`), and for
@@ -153,7 +154,7 @@ in the database or logged.
 | `M365_CLIENT_ID` | Application (client) ID of Cyreva's multi-tenant app registration |
 | `M365_CLIENT_CERTIFICATE_FILE` and `M365_CLIENT_CERTIFICATE_KEY_FILE` | PEM certificate and its RSA private key (preferred). Without `_FILE`, the PEM text itself |
 | `M365_CLIENT_SECRET_FILE` or `M365_CLIENT_SECRET` | A client secret instead of a certificate. Set one kind only |
-| `M365_REDIRECT_URI` | API only: `https://<api host>/v1/integrations/microsoft365/callback`, exactly as registered on the app. The consent and the administrator's sign-in both come back to it |
+| `M365_REDIRECT_URI` | API only: `https://<api host>/v1/integrations/microsoft365/callback`, exactly as registered on the app. The consent and the administrator's sign-in both come back to it. The sign-in link the API hands out is on the same host (`.../microsoft365/sign-in`) and sets a cookie there, so browsers must reach the API under this host |
 | `TRUST_PROXY` | API only, optional. Which reverse proxies may name the client's address in `X-Forwarded-For`: a number of proxy hops (1 to 16), or a comma-separated list of proxy addresses or CIDR ranges, for example `10.0.0.0/8,127.0.0.1` (at most 32). Unset: the address is the TCP peer. Refused: `true`, any range wider than /8 (such as `0.0.0.0/0`, `::/0` or `0.0.0.0/1`), and IPv4-mapped IPv6 forms. A hop count is safe only if the API cannot be reached except through those proxies |
 
 With none of the `M365_` variables set, the API starts and its connection
@@ -161,18 +162,37 @@ routes answer 503. With some set and others missing or wrong, it refuses to
 start; so it does, with a one-line message, on a `TRUST_PROXY` it cannot
 read or that is one of the refused values above.
 
-The callback route is limited per client address (20 a minute) and in total
-(300 a minute), counted in each API process. Behind a reverse proxy, set
-`TRUST_PROXY`: without it every caller has the proxy's address and they all
-share the allowance of one address. That is the default, and the API does
-not refuse to start in that state: it writes a warning to its log at start
-when `M365_REDIRECT_URI` is an `https://` address and `TRUST_PROXY` is
-unset.
+The two browser routes (the sign-in page and the callback) are limited per
+client address (20 a minute) and in total (300 a minute), counted in each
+API process. The limit is on requests that cannot be anybody's answer: a
+request beyond it is answered 429 unless the state or sign-in link it
+carries is a live one, which the API looks up with one short database
+statement (two connections at most are used for this). A real answer is
+therefore not turned away by an ordinary flood of other people's requests,
+and what the limit saves is everything else such a request would cost. The
+look-ups queue up to 5000 deep; a flood heavy enough to fill that queue
+does get a real answer turned away with 429 and its state left unused for
+its five minutes (ADR 0007). Behind a reverse proxy,
+set `TRUST_PROXY`: without it every caller has the proxy's address and they
+all share the allowance of one address, so there is no limit per caller and
+once the allowance is used up every well-formed request reaches the
+database for that lookup. That is the default, and the API does not refuse
+to start in that state: it writes a warning to its log at start when
+`M365_REDIRECT_URI` is an `https://` address and `TRUST_PROXY` is unset.
 
 The API's request log holds the method and path of each request and never
-the query string, so the callback's `code` and `state` are not in it. A
-reverse proxy in front of the API keeps its own log; configure it the same
-way.
+the query string, a header or a body, so the callback's `code` and `state`,
+the sign-in link's token and the sign-in cookie are not in it. A reverse
+proxy in front of the API keeps its own log; configure it the same way, for
+`/v1/integrations/microsoft365/callback` and
+`/v1/integrations/microsoft365/sign-in`.
+
+A clinic's and a provider's name are shown to the Microsoft administrator
+who decides whom to connect to. Migration 0007 limits both to one line of
+at most 80 characters without control characters, direction marks and
+overrides or other invisible characters (existing names are cleaned when it
+is applied, and each changed clinic name is audited as
+`clinic.name_normalised_by_migration`); the pages filter them again.
 
 Connecting takes three steps, and neither of the first two connects
 anything:
@@ -184,14 +204,24 @@ anything:
 curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
   http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/connect
 
-# 2. ask for signInUrl; a Global Administrator of that same tenant opens it
-#    and signs in. They are shown the clinic and provider the sign-in was
-#    started for, and a one-time code (XXXX-XXXX). Still "unverified".
+# 2. ask for signInUrl. It is an address of this API, not Microsoft's, and
+#    works once, for 15 minutes. A Global Administrator of that same tenant
+#    opens it in their own browser: the page names the clinic and provider
+#    the link was made for and says what continuing does. "Continue" sets a
+#    cookie in that browser and sends it to Microsoft's sign-in; the answer
+#    has to come back within 5 minutes, in that same browser, in the query
+#    string. Only then are they shown the clinic and provider again and a
+#    one-time code (XXXX-XXXX). Still "unverified". An answer presented by
+#    any other browser, as a form post, or with the state repeated is used
+#    up and shows a failure page that says not to send its address to
+#    anyone; one in the fragment is used up if the page's script runs.
 curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" \
   http://127.0.0.1:8080/v1/clinics/$CLINIC/integrations/microsoft365/verify
 
 # 3. the clinic's manager (not a technician) submits the code the
-#    administrator gave them: within 10 minutes, at most 5 attempts.
+#    administrator gave them: within 10 minutes, at most 5 attempts, and
+#    while the API session that asked for signInUrl in step 2 is still
+#    live (revoking that token, or its expiry, discards the code).
 #    Only then is the status "connected".
 curl -X POST -H "authorization: Bearer $MANAGER_TOKEN" -H 'content-type: application/json' \
   -d '{"code":"XXXX-XXXX"}' \
@@ -324,10 +354,44 @@ Rules:
   enrolment tokens, ticket writes) takes that clinic's audit lock first and
   runs one at a time (ADR 0008, "Lock order"). One that cannot get a lock in
   5 seconds is answered 503 with `Retry-After` (1 second from the API, 5
-  from the gateway) and has written nothing. The gateway lets at most two
-  check-ins and tickets of one clinic, and two enrolments, into the database
-  at a time, so one clinic's stuck lock does not take its whole connection
-  pool.
+  from the gateway) and has written nothing, with one exception, the kill
+  switch:
+  - Turning the kill switch **on** is two steps. The first sets the switch
+    and commits. The second cancels the AI's undelivered commands and writes
+    the audit entry; it is tried up to five times, so with the clinic's
+    audit lock stuck the answer comes after about 26 seconds. That answer is
+    503 (or 429 if four kill switch calls for the clinic are already in
+    progress) with `"on": true, "cancelPending": true` in the body: the
+    switch **is on**, the commands are not cancelled yet and there is no
+    audit entry yet. Send the request again to finish. Meanwhile no check-in
+    hands over an AI command, because the gateway reads the switch itself. A
+    503 without `"on": true` means the switch was not set by this request.
+    Turning it off is one transaction; it is also tried five times, and its
+    503 has changed nothing.
+  - A gateway 503 always means nothing was written: the same signed request,
+    or the same enrolment token, can be sent again. A request waits at most
+    15 seconds for its turn; once its call is in the database the gateway
+    waits for the database's own answer (a lock wait ends after 5 seconds, a
+    call after 12), so an answer can take up to 27 seconds.
+  - An API transaction that is 15 seconds old starts no further statement
+    and is not committed: 503, rolled back.
+- Shares, so that one clinic's stuck lock does not take a whole connection
+  pool (ADR 0008 has the numbers and what they do not cover). Gateway: at
+  most two check-ins and tickets and one enrolment of a clinic are in the
+  database at a time; at most four waiting or running requests per device;
+  an enrolment whose token is unknown, expired or used is refused before it
+  waits for anything; and one source address may make 30 enrolment requests
+  a minute; beyond that a request is answered 429 unless its token is a
+  live one (looked up two at a time), so callers who share an address
+  cannot stop each other enrolling. Behind a reverse proxy every caller
+  shares one address until the proxy is named, and the gateway logs a
+  warning at start when it is not. The address is the connection's unless
+  `GATEWAY_TRUSTED_PROXIES` (a comma-separated list of proxy addresses or
+  CIDR ranges, none wider than /8) names the reverse proxy in front of the
+  gateway. API: per clinic, four decisions, four ticket writes, four
+  enrolment-token or autonomy changes and four kill switch steps in
+  progress, then 429; at most eight handler connections per clinic, and two
+  of the kill switch's four.
 - A ticket opened on a clinic computer is signed with the device key like a
   check-in, linked to the device and to its assigned user, and recorded as
   written by `staff`, `device:<id>`: the platform knows the computer, not

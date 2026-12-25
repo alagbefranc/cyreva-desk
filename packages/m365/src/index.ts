@@ -14,6 +14,7 @@ export {
   GLOBAL_ADMINISTRATOR_ROLE,
   GraphClient,
   GraphError,
+  LOGIN_ORIGIN,
   PRIVILEGED_ROLE_TEMPLATES,
   adminConsentUrl,
   signInUrl,

@@ -103,6 +103,10 @@ func (s *slowStore) Device(_ context.Context, id string) (gateway.Device, error)
 	return d, nil
 }
 
+func (s *slowStore) EnrolClinic(context.Context, string, ed25519.PublicKey) (string, error) {
+	return "stuck", nil
+}
+
 func (s *slowStore) Enrol(ctx context.Context, _ string, _ gateway.Device) (string, error) {
 	return "d-new", s.wait(ctx, "stuck")
 }
@@ -167,7 +171,10 @@ func TestStoreCallsHaveADeadline(t *testing.T) {
 // rest are turned away at once, and another clinic is served meanwhile.
 func TestOneClinicsWaitingRequestsAreCapped(t *testing.T) {
 	store, ids := newSlowStore(t)
-	limits := gateway.Limits{StoreTimeout: 20 * time.Second, PerClinic: 2, WaitingPerClinic: 3, Enrolments: 1}
+	// All twelve requests come from one device and all twelve enrolments
+	// carry one token, so the bound per device is lifted here; it has its
+	// own test.
+	limits := gateway.Limits{StoreTimeout: 20 * time.Second, PerClinic: 2, WaitingPerClinic: 3, Enrolments: 1, PerDevice: 100}
 	srv := httptest.NewServer(gateway.NewServerWith(store, limits).Handler())
 	defer srv.Close()
 
@@ -363,8 +370,7 @@ func TestPGHeldAuditLockOfOneClinicDoesNotStopAnother(t *testing.T) {
 			t.Fatalf("only %d of 13 stuck requests were answered", i)
 		}
 	}
-	// A call given up at the request's deadline is cancelled in the database
-	// too; at the latest its own lock wait runs out.
+	// No call is left in the database: each ended at its own lock timeout.
 	deadline = time.Now().Add(lockTimeout + 2*time.Second)
 	for f.count(t, "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'") != 0 {
 		if time.Now().After(deadline) {

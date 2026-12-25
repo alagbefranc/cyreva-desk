@@ -1,12 +1,17 @@
 /**
  * TRUST_PROXY: whose word the API takes for a client's address.
  *
- * The limit on the Microsoft 365 callback is per client address. Behind a
- * reverse proxy every connection comes from the proxy, so without this
- * setting all callers share one address and one allowance. With it, the
- * address is read from X-Forwarded-For, but only as far as the proxies named
- * here vouch for it; a client cannot choose its own address by sending the
- * header.
+ * The limit on the Microsoft 365 browser routes (the sign-in page and the
+ * callback) is per client address. Behind a reverse proxy every connection
+ * comes from the proxy, so without this setting all callers share one
+ * address and one allowance. With it, the address is read from
+ * X-Forwarded-For, but only as far as the proxies named here vouch for it; a
+ * client cannot choose its own address by sending the header.
+ *
+ * What the limit is worth: a request beyond it is answered 429 unless the
+ * state or start token it carries is live, which costs one database lookup.
+ * So a shared allowance does not turn real answers away; it means that every
+ * request with a well-formed state, from anyone, reaches the database.
  *
  *   unset or empty      trust nobody: the address is the TCP peer (default)
  *   a number 1-16       that many proxies stand in front of the API. Safe
@@ -114,9 +119,10 @@ export function trustProxyFromEnv(env: Record<string, string | undefined>): Trus
  * A warning for the start-up log, or undefined. The Microsoft 365 callback
  * must be registered as an HTTPS address and this API speaks plain HTTP, so
  * an HTTPS redirect address means a reverse proxy stands in front of it.
- * Without TRUST_PROXY every caller then has the proxy's address: they share
- * one allowance on the callback, and a few requests from anyone turn
- * everyone else away.
+ * Without TRUST_PROXY every caller then has the proxy's address and they
+ * share one allowance on the Microsoft 365 browser routes. A live link is
+ * still let through; what is lost is the limit per caller: once anyone has
+ * used the allowance up, every well-formed request costs a database lookup.
  */
 export function trustProxyWarning(redirectUri: string | undefined, trustProxy: TrustProxy | undefined): string | undefined {
   if (trustProxy !== undefined || redirectUri === undefined) return undefined;
@@ -129,8 +135,9 @@ export function trustProxyWarning(redirectUri: string | undefined, trustProxy: T
   if (!https) return undefined;
   return (
     "WARNING: M365_REDIRECT_URI is an HTTPS address, so this API is behind a reverse proxy, but TRUST_PROXY is not set. " +
-    "Every caller of the Microsoft 365 callback is counted under the proxy's address and shares one allowance " +
-    "(20 requests a minute by default): a few requests from anyone turn everyone else away. " +
+    "Every caller of the Microsoft 365 sign-in page and callback is counted under the proxy's address and shares one allowance " +
+    "(20 requests a minute by default). A live link is still answered, but once anyone has used the allowance up " +
+    "every well-formed request from anyone costs a database lookup: there is no limit per caller. " +
     "Set TRUST_PROXY to the proxy's address or range, or to the number of proxy hops if the API is reachable through the proxy alone."
   );
 }

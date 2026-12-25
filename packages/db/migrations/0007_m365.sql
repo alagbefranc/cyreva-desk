@@ -23,6 +23,67 @@ create function printable_ascii(p_text text, p_max integer)
       '[^ -~]', '?', 'g'), p_max)
   $$;
 
+-- A clinic's and a provider's name are shown to a Microsoft administrator on
+-- the pages where they decide whom they are connecting their organisation
+-- to. They are plain, short text: at most 80 characters, no control
+-- characters, line or paragraph separators (each becomes a space), none of
+-- the invisible formatting characters listed below (bidirectional marks,
+-- embeddings, overrides and isolates, zero-width characters, the soft
+-- hyphen, the byte order mark, tag characters; each is removed), no run of
+-- spaces and no space at either end. The list is a fixed one, not "whatever
+-- Unicode calls a format character"; the API filters by Unicode category
+-- again before it shows a name. In an SQL_ASCII database the same
+-- characters are matched as their UTF-8 bytes and the limit is 80 bytes.
+create function display_name_clean(p_text text)
+  returns text
+  language sql stable set search_path = pg_catalog, public, pg_temp
+  as $$
+    with cut as (
+      select getdatabaseencoding() = 'SQL_ASCII' as bytes,
+             btrim(regexp_replace(regexp_replace(regexp_replace(coalesce(p_text, ''),
+               case when getdatabaseencoding() = 'SQL_ASCII'
+                    then '[\x01-\x1F\x7F]|\xC2[\x80-\x9F]|\xE2\x80[\xA8\xA9]'
+                    else '[\u0001-\u001F\u007F-\u009F\u2028\u2029]' end, ' ', 'g'),
+               case when getdatabaseencoding() = 'SQL_ASCII'
+                    then '\xC2\xAD|\xD8\x9C|\xE1\xA0\x8E|\xE2\x80[\x8B-\x8F\xAA-\xAE]|\xE2\x81[\xA0-\xAF]'
+                         || '|\xEF\xBB\xBF|\xEF\xBF[\xB9-\xBB]|\xF3\xA0[\x80\x81][\x80-\xBF]'
+                    else '[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\uFFF9-\uFFFB'
+                         || '\U000E0000-\U000E007F]' end, '', 'g'),
+               ' +', ' ', 'g'), ' ') as t
+    )
+    select rtrim(case when length(t) <= 80 then t
+                      -- Bytes, not characters: do not leave half a character at the cut.
+                      when bytes then regexp_replace(left(t, 80), '[\xC0-\xFF][\x80-\xBF]*$', '')
+                      else left(t, 80) end, ' ')
+    from cut
+  $$;
+
+-- Names that were stored before this rule are brought under it, and each
+-- changed clinic name is audited (the audit chain lock first, as everywhere).
+update providers p set name = coalesce(nullif(display_name_clean(p.name), ''), 'Unnamed provider')
+  where p.name is distinct from display_name_clean(p.name) or p.name = '';
+do $$
+declare
+  r record;
+begin
+  for r in
+    select c.id from public.clinics c
+    where c.name is distinct from public.display_name_clean(c.name) or c.name = ''
+    order by c.id
+  loop
+    perform pg_advisory_xact_lock(hashtextextended(r.id::text, 0));
+    update public.clinics c set name = coalesce(nullif(public.display_name_clean(c.name), ''), 'Unnamed clinic')
+      where c.id = r.id;
+    insert into public.audit_log (clinic_id, actor, event, detail)
+      values (r.id, 'migration', 'clinic.name_normalised_by_migration',
+              jsonb_build_object('reason', 'name_not_displayable'));
+  end loop;
+end $$;
+alter table providers add constraint providers_name_displayable
+  check (name <> '' and name = display_name_clean(name));
+alter table clinics add constraint clinics_name_displayable
+  check (name <> '' and name = display_name_clean(name));
+
 -- 1. Integrations -----------------------------------------------------------------
 
 -- One row per clinic and kind. status:
@@ -114,12 +175,22 @@ create trigger integrations_reserve_tenant
 -- is refused once that very session is revoked or has expired. purpose:
 --   consent  the admin-consent redirect
 --   verify   the administrator sign-in that verifies the link. It is for one
---            tenant and for one recorded consent (consent_state_hash), and
---            carries what the sign-in must come back with: the SHA-256 of
---            the nonce, and the PKCE code verifier. The verifier is erased
---            when the state is used, spent or has expired. It is not a
---            Microsoft credential and opens nothing without the app's own
---            credential, which is never stored here.
+--            tenant and for one recorded consent (consent_state_hash).
+--            The row has two lives:
+--            1. Not begun (begun_at is null). state_hash is the hash of a
+--               one-time start token: the address of our own page that
+--               names the clinic and its provider. It opens nothing at
+--               Microsoft. At most 15 minutes.
+--            2. Begun, when somebody pressed "continue" on that page
+--               (integration_sign_in_begin). state_hash is replaced by the
+--               hash of the state that goes to Microsoft and comes back;
+--               the row gets the SHA-256 of the nonce, the PKCE code
+--               verifier, and browser_hash: the SHA-256 of a random cookie
+--               set in the browser that pressed "continue". At most 5
+--               minutes from that moment. The start token is gone.
+--            The verifier is erased when the state is used, spent or has
+--            expired. It is not a Microsoft credential and opens nothing
+--            without the app's own credential, which is never stored here.
 -- completed_at is set when the state has done what it was for: its consent
 -- was recorded, or its sign-in was accepted. Each happens at most once.
 create table integration_consent_states (
@@ -134,18 +205,26 @@ create table integration_consent_states (
   consent_state_hash bytea check (octet_length(consent_state_hash) = 32),
   code_verifier    text check (code_verifier ~ '^[A-Za-z0-9_-]{43,128}$'),
   nonce_hash       bytea check (octet_length(nonce_hash) = 32),
+  browser_hash     bytea check (octet_length(browser_hash) = 32),
   created_at       timestamptz not null default now(),
+  begun_at         timestamptz,
   expires_at       timestamptz not null,
   used_at          timestamptz,
   completed_at     timestamptz,
-  -- Never valid for more than 15 minutes, whatever the caller asked for.
+  -- Never valid for more than 15 minutes, whatever the caller asked for; a
+  -- sign-in that has begun, for no more than 5 minutes from then.
   constraint integration_consent_states_short_lived
-    check (expires_at <= created_at + interval '15 minutes'),
+    check (expires_at <= created_at + interval '15 minutes'
+           or (begun_at is not null and expires_at <= begun_at + interval '5 minutes')),
+  constraint integration_consent_states_begun_short_lived
+    check (begun_at is null
+           or (begun_at <= created_at + interval '15 minutes' and expires_at <= begun_at + interval '5 minutes')),
   constraint integration_consent_states_purpose
     check ((purpose = 'consent' and tenant_id is null and code_verifier is null and nonce_hash is null
-            and consent_state_hash is null)
-           or (purpose = 'verify' and tenant_id is not null and nonce_hash is not null
-               and consent_state_hash is not null)),
+            and consent_state_hash is null and begun_at is null and browser_hash is null)
+           or (purpose = 'verify' and tenant_id is not null and consent_state_hash is not null
+               and ((begun_at is null and nonce_hash is null and code_verifier is null and browser_hash is null)
+                    or (begun_at is not null and nonce_hash is not null and browser_hash is not null)))),
   constraint integration_consent_states_completed_after_use
     check (completed_at is null or used_at is not null)
 );
@@ -158,8 +237,10 @@ create index integration_consent_states_clinic on integration_consent_states (cl
 -- provider; only the SHA-256 of that code (salted with the clinic's ID by
 -- the API) is kept. The row lives for ten minutes at most and for five wrong
 -- attempts at most, and belongs to one chain: the consent state that
--- recorded the claim and the sign-in state that proved it. One row per
--- clinic; a new sign-in replaces it. No role but the owner can read or write
+-- recorded the claim and the sign-in state that proved it. started_with is
+-- the API session the sign-in was started with: the confirmation is refused
+-- and discarded once that session has ended. One row per clinic; a new
+-- sign-in replaces it. No role but the owner can read or write
 -- this table: it is reached only through integration_sign_in_verified,
 -- integration_confirm, integration_confirmation and the functions that
 -- discard it.
@@ -174,6 +255,7 @@ create table integration_confirmations (
   administrator_object_id uuid,
   started_by_kind     text not null check (started_by_kind in ('manager', 'technician')),
   started_by_id       text not null,
+  started_with        uuid not null,
   attempts            integer not null default 0 check (attempts between 0 and 4),
   created_at          timestamptz not null default now(),
   expires_at          timestamptz not null,
@@ -270,10 +352,11 @@ create policy tenant on managed_devices
 -- functions below, and accounts, managed devices and sync times are written
 -- only by the connector's functions.
 grant select on integrations, integration_tenants, identity_accounts, managed_devices to cyreva_app;
--- The API creates states and cannot read them back; used_at is set, and the
--- code verifier returned, only by the consume functions.
+-- The API creates states and cannot read them back. used_at is set, and the
+-- code verifier returned, only by the consume functions; the nonce hash, the
+-- verifier and the browser hash are written only by integration_sign_in_begin.
 grant insert (state_hash, clinic_id, kind, started_by_kind, started_by_id, started_with, expires_at,
-              purpose, tenant_id, consent_state_hash, code_verifier, nonce_hash)
+              purpose, tenant_id, consent_state_hash)
   on integration_consent_states to cyreva_app;
 -- integration_confirmations is granted to nobody.
 
@@ -429,15 +512,110 @@ begin
   return next;
 end $$;
 
--- Consumes a sign-in state, with the same rules, and hands back what the
--- sign-in must match: the tenant it was started for, the PKCE verifier and
--- the hash of the nonce. The verifier is erased from the row. Nothing is
--- returned unless the consent the sign-in was started for (the same tenant,
--- recorded by the same consent state) is still the one waiting for the
--- clinic.
-create function integration_verify_consume(p_state_hash bytea)
+-- Whether a start token, a consent state or a begun sign-in state with this
+-- hash is still open (not used, not expired). The callback's rate limit asks
+-- this before it turns a request away, so that a flood of made-up states
+-- cannot keep a real one from arriving. It says nothing else about the row.
+create function integration_state_live(p_state_hash bytea)
+  returns boolean
+  language sql stable security definer set search_path = pg_catalog, public, pg_temp
+  as $$
+    select exists (select from public.integration_consent_states s
+                   where s.state_hash = p_state_hash and s.used_at is null and s.expires_at > now())
+  $$;
+
+-- Whom a sign-in link was made for: the names our own page shows before
+-- anything is sent to Microsoft. Nothing for a start token that is unknown,
+-- used, begun or expired, whose starter's session has ended, or whose
+-- consent is no longer the one waiting. Reads only; opening the page spends
+-- nothing (a link preview must not use the link up).
+create function integration_sign_in_start(p_start_hash bytea)
+  returns table (clinic_name text, provider_name text)
+  language sql stable security definer set search_path = pg_catalog, public, pg_temp
+  as $$
+    select cl.name, p.name
+    from public.integration_consent_states s
+    join public.clinics cl on cl.id = s.clinic_id
+    join public.providers p on p.id = cl.provider_id
+    where s.state_hash = p_start_hash and s.purpose = 'verify' and s.begun_at is null
+      and s.used_at is null and s.expires_at > now()
+      and public.integration_starter_live(s.clinic_id, s.started_by_kind, s.started_by_id, s.started_with)
+      and exists (select from public.integrations i
+                  where i.clinic_id = s.clinic_id and i.kind = s.kind
+                    and i.unverified_tenant_id = s.tenant_id
+                    and i.unverified_state_hash = s.consent_state_hash)
+  $$;
+
+-- Somebody pressed "continue" on our page: the start token is exchanged, at
+-- most once, for the state that goes to Microsoft. The row keeps the hash of
+-- that state in place of the start token's, the hash of the nonce, the PKCE
+-- verifier, and the hash of the cookie the API sets in that browser; from
+-- now it lives five minutes. Returns the clinic and tenant, or nothing (and
+-- the row is spent) when the starter's session has ended or the consent is
+-- no longer the one waiting. Nothing for an unknown, used, begun or expired
+-- start token.
+create function integration_sign_in_begin(p_start_hash bytea, p_state_hash bytea, p_nonce_hash bytea,
+                                          p_code_verifier text, p_browser_hash bytea)
+  returns table (clinic_id uuid, kind text, started_by_kind text, started_by_id text, tenant_id uuid,
+                 expires_at timestamptz)
+  language plpgsql security definer set search_path = pg_catalog, public, pg_temp
+  as $$
+declare
+  v record;
+begin
+  if p_start_hash is null or p_state_hash is null or p_nonce_hash is null or p_code_verifier is null
+     or p_browser_hash is null or p_state_hash = p_start_hash then
+    return;
+  end if;
+  select s.clinic_id, s.kind, s.started_by_kind, s.started_by_id, s.started_with, s.tenant_id, s.consent_state_hash
+    into v
+    from public.integration_consent_states s
+    where s.state_hash = p_start_hash and s.purpose = 'verify' and s.begun_at is null
+      and s.used_at is null and s.expires_at > now()
+    for update;
+  if not found then
+    return;
+  end if;
+  if not public.integration_starter_live(v.clinic_id, v.started_by_kind, v.started_by_id, v.started_with)
+     or not exists (select from public.integrations i
+                    where i.clinic_id = v.clinic_id and i.kind = v.kind
+                      and i.unverified_tenant_id = v.tenant_id
+                      and i.unverified_state_hash = v.consent_state_hash) then
+    update public.integration_consent_states s set used_at = now() where s.state_hash = p_start_hash;
+    return;
+  end if;
+  update public.integration_consent_states s
+    set state_hash = p_state_hash, nonce_hash = p_nonce_hash, code_verifier = p_code_verifier,
+        browser_hash = p_browser_hash, begun_at = now(), expires_at = now() + interval '5 minutes'
+    where s.state_hash = p_start_hash;
+  clinic_id := v.clinic_id;
+  kind := v.kind;
+  started_by_kind := v.started_by_kind;
+  started_by_id := v.started_by_id;
+  tenant_id := v.tenant_id;
+  expires_at := now() + interval '5 minutes';
+  return next;
+end $$;
+
+-- Consumes a begun sign-in state, with the same rules as a consent state.
+-- Presenting a known, open state spends it whatever else is true of the
+-- request, and erases the verifier. What comes back:
+--   outcome 'ok'             p_browser_hash is the hash stored when the
+--                            sign-in was begun: the browser that pressed
+--                            "continue" on our page is the one presenting
+--                            the answer. With it come the tenant the sign-in
+--                            was started for, the PKCE verifier and the hash
+--                            of the nonce.
+--   outcome 'wrong_browser'  any other presentation (no cookie, another
+--                            browser's). No verifier and no nonce hash: the
+--                            API shows nothing but its failure page.
+-- Nothing is returned (the state is spent all the same) when the starter's
+-- session has ended or the consent the sign-in was started for (the same
+-- tenant, recorded by the same consent state) is no longer the one waiting
+-- for the clinic.
+create function integration_verify_consume(p_state_hash bytea, p_browser_hash bytea)
   returns table (clinic_id uuid, kind text, started_by_kind text, started_by_id text,
-                 tenant_id uuid, code_verifier text, nonce_hash bytea)
+                 tenant_id uuid, code_verifier text, nonce_hash bytea, outcome text)
   language plpgsql security definer set search_path = pg_catalog, public, pg_temp
   as $$
 declare
@@ -447,10 +625,10 @@ begin
   update public.integration_consent_states s set code_verifier = null
     where s.expires_at <= now() and s.code_verifier is not null;
   select s.clinic_id, s.kind, s.started_by_kind, s.started_by_id, s.started_with, s.tenant_id,
-         s.consent_state_hash, s.code_verifier, s.nonce_hash
+         s.consent_state_hash, s.code_verifier, s.nonce_hash, s.browser_hash
     into v
     from public.integration_consent_states s
-    where s.state_hash = p_state_hash and s.purpose = 'verify'
+    where s.state_hash = p_state_hash and s.purpose = 'verify' and s.begun_at is not null
       and s.used_at is null and s.expires_at > now()
     for update;
   if not found then
@@ -471,8 +649,45 @@ begin
   started_by_kind := v.started_by_kind;
   started_by_id := v.started_by_id;
   tenant_id := v.tenant_id;
+  if p_browser_hash is null or v.browser_hash is distinct from p_browser_hash then
+    outcome := 'wrong_browser';
+    return next;
+    return;
+  end if;
   code_verifier := v.code_verifier;
   nonce_hash := v.nonce_hash;
+  outcome := 'ok';
+  return next;
+end $$;
+
+-- Spends a state without doing anything else with it: for an answer that
+-- arrived in a way the API does not accept (a form post, or a fragment whose
+-- state our page hands in). A consent state or a begun sign-in state; the
+-- verifier is erased. Returns whose it was, for the audit entry, or nothing
+-- when no open state has that hash or its starter's session has ended.
+create function integration_state_spend(p_state_hash bytea)
+  returns table (clinic_id uuid, kind text, started_by_kind text, started_by_id text, purpose text, tenant_id uuid)
+  language plpgsql security definer set search_path = pg_catalog, public, pg_temp
+  as $$
+declare
+  v record;
+begin
+  update public.integration_consent_states s set used_at = now(), code_verifier = null
+    where s.state_hash = p_state_hash and s.used_at is null and s.expires_at > now()
+      and (s.purpose = 'consent' or s.begun_at is not null)
+    returning s.clinic_id, s.kind, s.started_by_kind, s.started_by_id, s.started_with, s.purpose, s.tenant_id into v;
+  if not found then
+    return;
+  end if;
+  if not public.integration_starter_live(v.clinic_id, v.started_by_kind, v.started_by_id, v.started_with) then
+    return;
+  end if;
+  clinic_id := v.clinic_id;
+  kind := v.kind;
+  started_by_kind := v.started_by_kind;
+  started_by_id := v.started_by_id;
+  purpose := v.purpose;
+  tenant_id := v.tenant_id;
   return next;
 end $$;
 
@@ -557,7 +772,7 @@ begin
     where x.state_hash = p_state_hash and x.clinic_id = p_clinic and x.kind = p_kind
       and x.purpose = 'verify' and x.completed_at is null
       and x.used_at is not null and x.used_at > now() - interval '5 minutes'
-    returning x.tenant_id, x.consent_state_hash, x.started_by_kind, x.started_by_id into s;
+    returning x.tenant_id, x.consent_state_hash, x.started_by_kind, x.started_by_id, x.started_with into s;
   if not found then
     return jsonb_build_object('result', 'no_consent');
   end if;
@@ -577,9 +792,9 @@ begin
   delete from public.integration_confirmations f where f.clinic_id = p_clinic and f.kind = p_kind;
   insert into public.integration_confirmations
       (clinic_id, kind, tenant_id, tenant_name, consent_state_hash, verify_state_hash, code_hash,
-       administrator_object_id, started_by_kind, started_by_id, created_at, expires_at)
+       administrator_object_id, started_by_kind, started_by_id, started_with, created_at, expires_at)
     values (p_clinic, p_kind, s.tenant_id, left(p_tenant_name, 256), s.consent_state_hash, p_state_hash,
-            p_code_hash, p_administrator, s.started_by_kind, s.started_by_id, now(), v_expires);
+            p_code_hash, p_administrator, s.started_by_kind, s.started_by_id, s.started_with, now(), v_expires);
   select cl.name, p.name into v_clinic_name, v_provider_name
     from public.clinics cl join public.providers p on p.id = cl.provider_id
     where cl.id = p_clinic;
@@ -588,7 +803,9 @@ begin
 end $$;
 
 -- Whether a confirmation is waiting for the clinic: when it expires and how
--- many attempts are left. Null when there is none. Never the code's hash.
+-- many attempts are left. Null when there is none, and when the session the
+-- sign-in was started with has ended (integration_confirm then discards the
+-- row). Never the code's hash.
 create function integration_confirmation(p_clinic uuid, p_kind text)
   returns jsonb
   language sql stable security definer set search_path = pg_catalog, public, pg_temp
@@ -598,23 +815,30 @@ create function integration_confirmation(p_clinic uuid, p_kind text)
     from public.integration_confirmations f
     where f.clinic_id = p_clinic and f.kind = p_kind and f.expires_at > now()
       and public.app_can_access(p_clinic) is true
+      and public.integration_starter_live(f.clinic_id, f.started_by_kind, f.started_by_id, f.started_with)
   $$;
 
 -- Completes a link: the clinic's manager gives the code that was shown to
 -- the Global Administrator who signed in. For a caller scoped to the clinic
 -- itself only, never for a provider scope; the API lets only a manager call
--- it. The pending confirmation must be unexpired and must belong to the
--- consent that is still waiting (same tenant, same consent state). A wrong
+-- it. The pending confirmation must be unexpired, must belong to the
+-- consent that is still waiting (same tenant, same consent state), and the
+-- API session its sign-in was started with must still be live: once that
+-- session is revoked or has expired, or its holder may no longer act for the
+-- clinic, the confirmation is discarded, whoever asks. A wrong
 -- code is counted, and the fifth discards the confirmation: the sign-in has
 -- to be made again. On success the tenant is reserved for the clinic, and
 -- stays reserved if the clinic later moves to another tenant; moving away
--- from a tenant retires what it synced. Returns
+-- from a tenant retires what it synced, and only if the move happens: a
+-- clinic that loses the tenant to another clinic in the same moment keeps
+-- its current tenant and everything synced from it. Returns
 --   {"result": "connected", "tenant_id", "previous_tenant_id",
 --    "administrator_object_id", "sign_in_started_by"}
 --   {"result": "wrong_code", "attempts_left": n}
 --   {"result": "discarded"}        that was the fifth wrong code
 --   {"result": "expired"}          the ten minutes are over
 --   {"result": "no_pending"}       nothing is waiting to be confirmed
+--   {"result": "starter_session_ended"}  see above; the confirmation is gone
 --   {"result": "tenant_reserved"}  another clinic holds the tenant
 -- or null when the caller may not do this. No result ever holds the code.
 create function integration_confirm(p_clinic uuid, p_kind text, p_code_hash bytea)
@@ -650,6 +874,11 @@ begin
     delete from public.integration_confirmations x where x.clinic_id = p_clinic and x.kind = p_kind;
     return jsonb_build_object('result', 'no_pending');
   end if;
+  -- The sign-in was started in an API session; when that has ended, so has this.
+  if not public.integration_starter_live(p_clinic, f.started_by_kind, f.started_by_id, f.started_with) then
+    delete from public.integration_confirmations x where x.clinic_id = p_clinic and x.kind = p_kind;
+    return jsonb_build_object('result', 'starter_session_ended');
+  end if;
   if f.code_hash <> p_code_hash then
     if f.attempts + 1 >= c_attempts then
       delete from public.integration_confirmations x where x.clinic_id = p_clinic and x.kind = p_kind;
@@ -667,21 +896,24 @@ begin
              where t.kind = p_kind and t.tenant_id = f.tenant_id and t.clinic_id <> p_clinic) then
     return jsonb_build_object('result', 'tenant_reserved', 'tenant_id', f.tenant_id);
   end if;
-  if v.tenant_id is not null and v.tenant_id <> f.tenant_id then
-    -- Another tenant from now on: what the old one synced is retired.
-    update public.identity_accounts a set removed_at = now(), user_id = null
-      where a.clinic_id = p_clinic and a.integration_id = v.id and a.removed_at is null;
-    update public.managed_devices m set removed_at = now(), device_id = null
-      where m.clinic_id = p_clinic and m.integration_id = v.id and m.removed_at is null;
-  end if;
+  -- One block, so one savepoint: the link is written first, and what the old
+  -- tenant synced is retired only if that write stands. If another clinic
+  -- reserved the tenant in the moment between the check and the write, the
+  -- block is undone as a whole and nothing of the current tenant is touched.
   begin
     update public.integrations i
       set tenant_id = f.tenant_id, tenant_name = f.tenant_name, status = 'connected',
           verified_at = now(), last_sync_at = null, last_error = null,
           unverified_tenant_id = null, unverified_tenant_name = null, unverified_state_hash = null
       where i.id = v.id;
+    if v.tenant_id is not null and v.tenant_id <> f.tenant_id then
+      -- Another tenant from now on: what the old one synced is retired.
+      update public.identity_accounts a set removed_at = now(), user_id = null
+        where a.clinic_id = p_clinic and a.integration_id = v.id and a.removed_at is null;
+      update public.managed_devices m set removed_at = now(), device_id = null
+        where m.clinic_id = p_clinic and m.integration_id = v.id and m.removed_at is null;
+    end if;
   exception when unique_violation then
-    -- Reserved by another clinic in the moment between the check and the write.
     return jsonb_build_object('result', 'tenant_reserved', 'tenant_id', f.tenant_id);
   end;
   return jsonb_build_object('result', 'connected', 'tenant_id', f.tenant_id,
@@ -1469,7 +1701,12 @@ revoke all on function integration_starter_token(bytea) from public;
 revoke all on function integration_starter_live(uuid, text, text, uuid) from public;
 revoke all on function integration_begin(uuid, text) from public;
 revoke all on function integration_consent_consume(bytea) from public;
-revoke all on function integration_verify_consume(bytea) from public;
+revoke all on function integration_verify_consume(bytea, bytea) from public;
+revoke all on function integration_state_live(bytea) from public;
+revoke all on function integration_sign_in_start(bytea) from public;
+revoke all on function integration_sign_in_begin(bytea, bytea, bytea, text, bytea) from public;
+revoke all on function integration_state_spend(bytea) from public;
+revoke all on function display_name_clean(text) from public;
 revoke all on function integration_consent_received(uuid, text, uuid, bytea) from public;
 revoke all on function integration_sign_in_verified(uuid, text, bytea, bytea, uuid, text) from public;
 revoke all on function integration_confirmation(uuid, text) from public;
@@ -1486,8 +1723,13 @@ revoke all on function connector_command_result(uuid, text, text, text, boolean)
 
 -- printable_ascii, integrations_reserve_tenant and integration_starter_live
 -- are granted to nobody: only the functions above call them, as their owner.
+-- display_name_clean is called by the check constraints on clinics.name and
+-- providers.name, which run as whoever writes the row.
+grant execute on function display_name_clean(text) to cyreva_app;
 grant execute on function integration_begin(uuid, text), integration_consent_consume(bytea),
-  integration_verify_consume(bytea), integration_consent_received(uuid, text, uuid, bytea),
+  integration_verify_consume(bytea, bytea), integration_state_live(bytea),
+  integration_sign_in_start(bytea), integration_sign_in_begin(bytea, bytea, bytea, text, bytea),
+  integration_state_spend(bytea), integration_consent_received(uuid, text, uuid, bytea),
   integration_sign_in_verified(uuid, text, bytea, bytea, uuid, text),
   integration_confirmation(uuid, text), integration_confirm(uuid, text, bytea),
   integration_starter_token(bytea), integration_disconnect(uuid, text),

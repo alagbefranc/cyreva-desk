@@ -3,9 +3,10 @@
  * Microsoft Graph. Nothing here reaches the network.
  */
 import { spawn } from "node:child_process";
-import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { hashToken, issueApiToken, migrate } from "@cyreva/db";
 import { GraphClient, secretCredential } from "@cyreva/m365";
 import { FakeGraph, type FakeSignIn } from "@cyreva/m365/testing";
@@ -14,7 +15,7 @@ import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.ts";
 import { pathOnly, requestLogOptions } from "../src/logging.ts";
-import { newConfirmationCode, windowLimiter } from "../src/m365.ts";
+import { FRAGMENT_SCRIPT, displayName, gate, newConfirmationCode, windowLimiter } from "../src/m365.ts";
 import { ProxyConfigError, fastifyCompile, trustProxyFromEnv, trustProxyWarning } from "../src/proxy.ts";
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL;
@@ -106,21 +107,78 @@ async function start(c: Clinic, token = c.mgr): Promise<string> {
   return new URL(r.json().consentUrl).searchParams.get("state")!;
 }
 
-function callback(params: Record<string, string | string[]>, method: "GET" | "HEAD" | "POST" = "GET", target = app) {
+/**
+ * A browser requests the callback. Unless headers are given, it is the
+ * browser that began the sign-in the state belongs to, and so holds its
+ * cookie; pass {} for a browser that holds none.
+ */
+function callback(
+  params: Record<string, string | string[]>,
+  method: "GET" | "HEAD" | "POST" = "GET",
+  target = app,
+  headers?: Record<string, string>,
+) {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) for (const x of [v].flat()) qs.append(k, x);
-  return target.inject({ method, url: `${CALLBACK}?${qs.toString()}` });
+  const state = typeof params.state === "string" ? params.state : "";
+  return target.inject({ method, url: `${CALLBACK}?${qs.toString()}`, headers: headers ?? cookieHeader(browsers.get(state)) });
 }
 const consent = (state: string, tenant: string, extra: Record<string, string> = {}, target = app) =>
   callback({ admin_consent: "True", tenant, state, ...extra }, "GET", target);
 
-/** Step two: asks for the sign-in address of the tenant whose consent is waiting. */
-async function startVerify(c: Clinic, token = c.mgr): Promise<string> {
+const SIGN_IN = "/v1/integrations/microsoft365/sign-in";
+const BROWSER_COOKIE = "__Secure-cyreva-m365-sign-in";
+/** Step two: asks for the sign-in link, which is an address of this API and not Microsoft's. */
+async function startLink(c: Clinic, token = c.mgr): Promise<string> {
   const r = await call(token, "POST", `${base(c)}/verify`);
   expect(r.statusCode, r.body).toBe(201);
   return r.json().signInUrl as string;
 }
-/** Someone signs in at the fake Microsoft, and their browser comes back to the callback. */
+/** The path and query of a sign-in link, for inject. */
+const pathOf = (linkUrl: string) => {
+  const u = new URL(linkUrl);
+  return u.pathname + u.search;
+};
+/** The value of the browser-binding cookie a response sets, or undefined. */
+function cookieSet(headers: Record<string, unknown>): string | undefined {
+  const all = [headers["set-cookie"]].flat().filter((h): h is string => typeof h === "string");
+  const mine = all.find((h) => h.startsWith(`${BROWSER_COOKIE}=`));
+  return mine?.slice(BROWSER_COOKIE.length + 1).split(";")[0];
+}
+/**
+ * A browser opens a sign-in link and presses "continue". Returns Microsoft's
+ * sign-in address it is sent to and the cookie it now holds.
+ */
+async function openLink(linkUrl: string, target = app): Promise<{ authorizeUrl: string; cookie: string; page: string }> {
+  const shown = await target.inject({ method: "GET", url: pathOf(linkUrl) });
+  expect(shown.statusCode, shown.body).toBe(200);
+  const go = await target.inject({
+    method: "POST",
+    url: pathOf(linkUrl),
+    headers: { "content-type": "application/x-www-form-urlencoded", "sec-fetch-site": "same-origin" },
+    payload: "",
+  });
+  expect(go.statusCode, go.body).toBe(303);
+  return { authorizeUrl: String(go.headers.location), cookie: cookieSet(go.headers)!, page: shown.body };
+}
+/** The cookie of the browser that began each sign-in in these tests, by the sign-in's state. */
+const browsers = new Map<string, string>();
+/**
+ * Step two up to Microsoft's door: the link is made, the administrator's
+ * browser opens it and presses "continue". Returns Microsoft's sign-in
+ * address; signedIn() below comes back in that same browser.
+ */
+async function startVerify(c: Clinic, token = c.mgr): Promise<string> {
+  const opened = await openLink(await startLink(c, token));
+  browsers.set(new URL(opened.authorizeUrl).searchParams.get("state")!, opened.cookie);
+  return opened.authorizeUrl;
+}
+const cookieHeader = (value: string | undefined): Record<string, string> =>
+  value === undefined ? {} : { cookie: `${BROWSER_COOKIE}=${value}` };
+/**
+ * Someone signs in at the fake Microsoft, and their browser comes back to
+ * the callback: by default the browser that began the sign-in, with its cookie.
+ */
 function signedIn(signInUrl: string, who: FakeSignIn = {}, target = app) {
   const back = new URL(fake.signIn(signInUrl, who));
   return callback({ code: back.searchParams.get("code")!, state: back.searchParams.get("state")! }, "GET", target);
@@ -191,6 +249,13 @@ async function sync(c: Clinic, upns: string[], devices: string[] = []): Promise<
 }
 
 const CONFIRM_PAGE = /<h1>Confirm this connection in Cyreva Desk<\/h1>/;
+const START_PAGE = /<h1>Connect Microsoft 365 to Cyreva Desk\?<\/h1>/;
+const NOT_TO_ANYONE = /Do not send the address of this page, or of the page before it, to anyone/;
+// Every page but two: the sign-in page may post its form, and the page for an answer without a query runs one fixed script.
+const CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const fragmentCsp = () =>
+  `default-src 'none'; script-src 'sha256-${createHash("sha256").update(FRAGMENT_SCRIPT).digest("base64")}'; connect-src 'self'; ` +
+  "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const FAILED_PAGE = /<h1>Microsoft 365 was not connected<\/h1>/;
 const CONSENT_PAGE = /<h1>One more step<\/h1>/;
 
@@ -621,31 +686,36 @@ describe("the callback", () => {
     ];
     const bodies = new Set(responses.map((r) => r.body));
     expect(responses.map((r) => r.statusCode)).toEqual([200, 400, 400, 400, 400]);
-    expect(bodies.size).toBe(2);
+    // The consent page, the failure page, and the failure page with its one
+    // script for a request that has no state in its query (the last one).
+    expect(bodies.size).toBe(3);
     for (const r of responses) {
       expect(r.body).not.toContain(marker);
       expect(r.body).not.toContain(c.tenant);
       expect(r.headers.location).toBeUndefined();
       expect(r.statusCode < 300 || r.statusCode >= 400).toBe(true);
       expect(r.headers["content-type"]).toBe("text/html; charset=utf-8");
-      expect(r.headers["content-security-policy"]).toBe("default-src 'none'; frame-ancestors 'none'");
+      expect(r.headers["content-security-policy"]).toBe(r === responses[4] ? fragmentCsp() : CSP);
       expect(r.headers["x-content-type-options"]).toBe("nosniff");
       expect(r.headers["cache-control"]).toBe("no-store");
       expect(r.headers["referrer-policy"]).toBe("no-referrer");
     }
   });
 
-  it("only GET reaches it: a HEAD or POST does not spend the state", async () => {
+  it("a HEAD does not reach it and spends nothing; a POST with the answer in the query is not read either", async () => {
     const c = await newClinic();
     const state = await start(c);
-    for (const method of ["HEAD", "POST"] as const) {
-      const r = await callback({ admin_consent: "True", tenant: c.tenant, state }, method);
-      expect([401, 404, 405]).toContain(r.statusCode);
-    }
+    const head = await callback({ admin_consent: "True", tenant: c.tenant, state }, "HEAD");
+    expect([401, 404, 405]).toContain(head.statusCode);
+    // A POST is answered (see "an answer that does not come in the query"), but its query is not looked at.
+    const post = await callback({ admin_consent: "True", tenant: c.tenant, state }, "POST");
+    expect(post.statusCode).toBe(400);
+    expect(post.body).toMatch(FAILED_PAGE);
+    expect(await link(c)).toMatchObject({ status: "pending" });
     expect((await consent(state, c.tenant)).statusCode).toBe(200);
   });
 
-  it("is rate limited per client address and in total, and a limited request does not spend the state", async () => {
+  it("is rate limited per client address and in total; a made-up state beyond the limit gets 429, a live one is still answered", async () => {
     const c = await newClinic();
     const state = await start(c);
     const limited = build({ perAddress: 3, total: 5, windowMs: 60_000 });
@@ -653,19 +723,27 @@ describe("the callback", () => {
       const from = (remoteAddress: string, s = `m365_${"x".repeat(32)}`) =>
         limited.inject({ method: "GET", url: `${CALLBACK}?admin_consent=True&tenant=${c.tenant}&state=${s}`, remoteAddress });
       for (let i = 0; i < 3; i++) expect((await from("203.0.113.5")).statusCode).toBe(400);
-      const blocked = await from("203.0.113.5", state);
+      const blocked = await from("203.0.113.5");
       expect(blocked.statusCode).toBe(429);
       expect(blocked.headers["retry-after"]).toBe("60");
-      expect(blocked.body).not.toContain(state);
+      expect(blocked.body).toMatch(NOT_TO_ANYONE);
       // Another address still gets through, until the total is used up. The
       // request that was turned away above does not count towards the total.
       expect((await from("203.0.113.6")).statusCode).toBe(400);
       expect((await from("203.0.113.7")).statusCode).toBe(400);
       expect((await from("203.0.113.8")).statusCode).toBe(429);
+      // The limit is for requests that cannot be anybody's answer. A live
+      // state is let through from an address that is over its allowance and
+      // with the total used up, and is spent like any other.
+      const real = await from("203.0.113.5", state);
+      expect(real.statusCode).toBe(200);
+      expect(real.body).toMatch(CONSENT_PAGE);
+      expect((await from("203.0.113.5", state)).statusCode).toBe(429);
     } finally {
       await limited.close();
     }
-    expect((await consent(state, c.tenant)).statusCode).toBe(200);
+    expect((await consent(state, c.tenant)).statusCode).toBe(400);
+    expect(await link(c)).toMatchObject({ status: "unverified" });
   });
 });
 
@@ -783,7 +861,15 @@ describe("the administrator sign-in", () => {
     const r = await call(c.mgr, "POST", `${base(c)}/verify`);
     expect(r.statusCode).toBe(201);
     expect(r.json().tenantId).toBe(c.tenant);
-    const u = new URL(r.json().signInUrl);
+    // What the manager gets is an address of this API. Microsoft's address is
+    // made only when a browser presses "continue" on the page there.
+    const linkUrl = new URL(r.json().signInUrl);
+    expect(linkUrl.origin + linkUrl.pathname).toBe(new URL(REDIRECT).origin + SIGN_IN);
+    expect(r.body).not.toContain("login.microsoftonline.com");
+    expect(r.body).not.toContain("m365v_");
+    const opened = await openLink(linkUrl.toString());
+    browsers.set(new URL(opened.authorizeUrl).searchParams.get("state")!, opened.cookie);
+    const u = new URL(opened.authorizeUrl);
     // The tenant's own authority: at "common" or "organizations" an administrator of any tenant could answer.
     expect(u.origin + u.pathname).toBe(`https://login.microsoftonline.com/${c.tenant}/oauth2/v2.0/authorize`);
     const p = Object.fromEntries(u.searchParams);
@@ -819,11 +905,12 @@ describe("the administrator sign-in", () => {
     expect(dump).not.toContain(p.state!.slice(6));
     expect(dump).not.toContain(p.nonce!);
     expect(dump).not.toContain(p.code_challenge!);
-    expect(await lastAudit(c)).toMatchObject({
-      actor: `manager:${c.mgrId}`,
-      event: "integration.verify_started",
-      detail: { kind: "microsoft365", tenant_id: c.tenant },
-    });
+    expect(dump).not.toContain(linkUrl.searchParams.get("t")!.slice(6));
+    expect(dump).not.toContain(opened.cookie);
+    expect((await audit(c)).slice(-2)).toMatchObject([
+      { actor: `manager:${c.mgrId}`, event: "integration.verify_started", detail: { kind: "microsoft365", tenant_id: c.tenant } },
+      { actor: `manager:${c.mgrId}`, event: "integration.sign_in_begun", detail: { kind: "microsoft365", tenant_id: c.tenant } },
+    ]);
 
     // Used once; the verifier is gone afterwards.
     const back = new URL(fake.signIn(u.toString()));
@@ -950,7 +1037,12 @@ describe("the administrator sign-in", () => {
   it("refuses an expired sign-in state, and one whose consent has been replaced by another tenant's", async () => {
     const c = await waiting();
     const expired = await startVerify(c);
-    await q("update integration_consent_states set created_at = now() - interval '16 minutes', expires_at = now() - interval '1 minute' where clinic_id = $1", [c.id]);
+    await q(
+      `update integration_consent_states
+       set created_at = now() - interval '16 minutes', begun_at = now() - interval '6 minutes', expires_at = now() - interval '1 minute'
+       where clinic_id = $1 and purpose = 'verify'`,
+      [c.id],
+    );
     expect((await signedIn(expired)).statusCode).toBe(400);
 
     const stale = await startVerify(c);
@@ -991,7 +1083,7 @@ describe("the administrator sign-in", () => {
       expect(r.body).not.toContain(marker);
       expect(r.body).not.toContain(c.tenant);
       expect(r.headers.location).toBeUndefined();
-      expect(r.headers["content-security-policy"]).toBe("default-src 'none'; frame-ancestors 'none'");
+      expect(r.headers["content-security-policy"]).toBe(CSP);
       expect(r.headers["cache-control"]).toBe("no-store");
     }
   });
@@ -1086,7 +1178,7 @@ describe("the manager's confirmation", () => {
     expect(first.body).toContain('<dd id="provider">&#60;b&#62;Prov&#60;/b&#62; &#38; &#34;Co&#34; &#39;x&#39;</dd>');
     expect(first.body).not.toContain("<script>");
     expect(first.body).not.toContain("<b>");
-    expect(first.headers["content-security-policy"]).toBe("default-src 'none'; frame-ancestors 'none'");
+    expect(first.headers["content-security-policy"]).toBe(CSP);
     expect(first.headers["cache-control"]).toBe("no-store");
     expect(first.headers.location).toBeUndefined();
 
@@ -1421,6 +1513,9 @@ describe("TRUST_PROXY cannot be set to believe everyone", () => {
 
   it("warns when the callback is behind HTTPS and TRUST_PROXY is unset, and only then", () => {
     expect(trustProxyWarning(REDIRECT, undefined)).toMatch(/TRUST_PROXY is not set/);
+    // What it warns of is what is true now: no limit per caller, not answers turned away.
+    expect(trustProxyWarning(REDIRECT, undefined)).toMatch(/A live link is still answered.*there is no limit per caller/);
+    expect(trustProxyWarning(REDIRECT, undefined)).not.toMatch(/turn everyone else away/);
     expect(trustProxyWarning(REDIRECT, 1)).toBeUndefined();
     expect(trustProxyWarning(REDIRECT, ["10.0.0.0/8"])).toBeUndefined();
     expect(trustProxyWarning("http://127.0.0.1:8080/v1/integrations/microsoft365/callback", undefined)).toBeUndefined();
@@ -1905,6 +2000,688 @@ describe("server configuration", { timeout: 30_000 }, () => {
   });
 });
 
+/** Another active manager of the clinic, with a session of their own. */
+async function anotherManager(c: Clinic): Promise<string> {
+  const userId = await id(
+    "insert into users (clinic_id, email, display_name, role) values ($1, $2, $2, 'manager') returning id",
+    [c.id, `second-${randomUUID().slice(0, 8)}@clinic.test`],
+  );
+  const client = await pool.connect();
+  try {
+    return await issueApiToken(client, { kind: "manager", userId, clinicId: c.id });
+  } finally {
+    client.release();
+  }
+}
+const waitingClinic = async (provider = prov) => {
+  const c = await newClinic(provider);
+  expect((await consent(await start(c), c.tenant)).statusCode).toBe(200);
+  return c;
+};
+const signInRow = async (c: Clinic) =>
+  (
+    await q<{ used: boolean; begun: boolean; verifier: string | null; browser_hash: Buffer | null; seconds: number }>(
+      `select used_at is not null as used, begun_at is not null as begun, code_verifier as verifier, browser_hash,
+              extract(epoch from expires_at - coalesce(begun_at, created_at))::float8 as seconds
+       from integration_consent_states where clinic_id = $1 and purpose = 'verify' order by created_at desc limit 1`,
+      [c.id],
+    )
+  )[0]!;
+
+describe("the sign-in starts on a page of ours", () => {
+  it("the link names the clinic and provider and says what continuing does; opening it changes nothing", async () => {
+    const provider = await id("insert into providers (name) values ('North <MSP> & Co') returning id");
+    const c = await waitingClinic(provider);
+    await q("update clinics set name = 'Riverside Dental' where id = $1", [c.id]);
+    const linkUrl = await startLink(c);
+    fake.calls.length = 0;
+    for (let i = 0; i < 3; i++) {
+      const shown = await app.inject({ method: "GET", url: pathOf(linkUrl) });
+      expect(shown.statusCode).toBe(200);
+      expect(shown.body).toMatch(START_PAGE);
+      expect(shown.body).toContain('<dd id="clinic">Riverside Dental</dd>');
+      expect(shown.body).toContain('<dd id="provider">North &#60;MSP&#62; &#38; Co</dd>');
+      expect(shown.body).toMatch(/sign in to Microsoft as a Global Administrator/);
+      expect(shown.body).toMatch(/can read your organisation's accounts and managed devices, and can lock, unlock and sign out accounts/);
+      expect(shown.body).toMatch(/If that is not your clinic and your IT provider, close this window/);
+      expect(shown.body).toMatch(NOT_TO_ANYONE);
+      // Nothing of Microsoft, of the tenant or of the request is on it, and nothing is set or sent.
+      expect(shown.body).not.toContain("login.microsoftonline.com");
+      expect(shown.body).not.toContain(c.tenant);
+      expect(shown.body).not.toContain(new URL(linkUrl).searchParams.get("t")!);
+      expect(shown.body).toContain('<form method="post"><button id="continue" type="submit">');
+      expect(shown.body).not.toContain("<script");
+      expect(shown.headers["set-cookie"]).toBeUndefined();
+      expect(shown.headers.location).toBeUndefined();
+      expect(shown.headers["content-security-policy"]).toBe(
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://login.microsoftonline.com",
+      );
+      expect(shown.headers["cache-control"]).toBe("no-store");
+      expect(shown.headers["referrer-policy"]).toBe("no-referrer");
+      expect(shown.headers["x-frame-options"]).toBe("DENY");
+    }
+    expect(fake.calls).toEqual([]);
+    expect(await signInRow(c)).toMatchObject({ used: false, begun: false, verifier: null, browser_hash: null });
+    // A link checker's HEAD gets nothing.
+    expect([401, 404, 405]).toContain((await app.inject({ method: "HEAD", url: pathOf(linkUrl) })).statusCode);
+    // The link still works afterwards.
+    await signedInAndConfirmed(c, (await (async () => {
+      const o = await openLink(linkUrl);
+      browsers.set(new URL(o.authorizeUrl).searchParams.get("state")!, o.cookie);
+      return o;
+    })()).authorizeUrl);
+    expect(await link(c)).toMatchObject({ status: "connected", tenant_id: c.tenant });
+  });
+
+  it("'continue' sets a cookie in that browser, stores only its hash, and only then sends the browser to Microsoft; once, and for five minutes", async () => {
+    const c = await waitingClinic();
+    const linkUrl = await startLink(c);
+    const go = await app.inject({
+      method: "POST",
+      url: pathOf(linkUrl),
+      headers: { "content-type": "application/x-www-form-urlencoded", "sec-fetch-site": "same-origin" },
+      payload: "",
+    });
+    expect(go.statusCode).toBe(303);
+    const to = new URL(String(go.headers.location));
+    expect(to.origin + to.pathname).toBe(`https://login.microsoftonline.com/${c.tenant}/oauth2/v2.0/authorize`);
+    expect(to.searchParams.getAll("response_mode")).toEqual(["query"]);
+    expect(go.body).toBe("");
+    const set = [go.headers["set-cookie"]].flat();
+    expect(set.length).toBe(1);
+    const value = cookieSet(go.headers)!;
+    expect(value).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(set[0]).toBe(
+      `__Secure-cyreva-m365-sign-in=${value}; Path=/v1/integrations/microsoft365; Max-Age=300; HttpOnly; SameSite=Lax; Secure`,
+    );
+    const row = await signInRow(c);
+    expect(row).toMatchObject({ used: false, begun: true });
+    expect(row.browser_hash!.equals(hashToken(value))).toBe(true);
+    expect(row.seconds).toBeLessThanOrEqual(300);
+    expect(row.seconds).toBeGreaterThan(290);
+    expect(JSON.stringify(await q("select * from integration_consent_states where clinic_id = $1", [c.id]))).not.toContain(value);
+    // The database refuses a longer life for a sign-in that has begun.
+    await expect(
+      q("update integration_consent_states set expires_at = begun_at + interval '5 minutes 1 second' where clinic_id = $1 and purpose = 'verify'", [c.id]),
+    ).rejects.toThrow(/integration_consent_states_(begun_)?short_lived/);
+
+    // The link is used up: neither the page nor a second 'continue' answers.
+    const again = await app.inject({ method: "POST", url: pathOf(linkUrl), headers: { "sec-fetch-site": "same-origin" } });
+    expect(again.statusCode).toBe(400);
+    expect(again.body).toMatch(FAILED_PAGE);
+    expect(again.headers["set-cookie"]).toBeUndefined();
+    expect(again.headers.location).toBeUndefined();
+    expect((await app.inject({ method: "GET", url: pathOf(linkUrl) })).statusCode).toBe(400);
+    // And the start token is not a state: the callback does not know it.
+    const t = new URL(linkUrl).searchParams.get("t")!;
+    expect((await callback({ state: t, code: "x" }, "GET", app, cookieHeader(value))).statusCode).toBe(400);
+    expect(await signInRow(c)).toMatchObject({ used: false, begun: true });
+
+    // Five minutes after 'continue' the answer is too late, in the right browser too.
+    await q(
+      `update integration_consent_states set created_at = now() - interval '10 minutes', begun_at = now() - interval '5 minutes 1 second',
+              expires_at = now() - interval '1 second' where clinic_id = $1 and purpose = 'verify'`,
+      [c.id],
+    );
+    browsers.set(to.searchParams.get("state")!, value);
+    const late = await signedIn(to.toString());
+    expect(late.statusCode).toBe(400);
+    expect(codeOn(late.body)).toBeUndefined();
+  });
+
+  it("a form on another site cannot press 'continue': the page with the names is shown and nothing begins", async () => {
+    const c = await waitingClinic();
+    const linkUrl = await startLink(c);
+    for (const site of ["cross-site", "same-site", "none"]) {
+      const r = await app.inject({
+        method: "POST",
+        url: pathOf(linkUrl),
+        headers: { "content-type": "application/x-www-form-urlencoded", "sec-fetch-site": site, origin: "https://evil.test" },
+        payload: "",
+      });
+      expect(r.statusCode, site).toBe(200);
+      expect(r.body).toMatch(START_PAGE);
+      expect(r.headers["set-cookie"]).toBeUndefined();
+      expect(r.headers.location).toBeUndefined();
+    }
+    expect(await signInRow(c)).toMatchObject({ used: false, begun: false });
+  });
+
+  it("a link that is unknown, malformed or expired, whose starter's session has ended, or whose consent was replaced, shows the failure page and sets nothing", async () => {
+    const c = await waitingClinic();
+    const expired = await startLink(c);
+    await q("update integration_consent_states set created_at = now() - interval '16 minutes', expires_at = now() - interval '1 minute' where clinic_id = $1 and purpose = 'verify'", [c.id]);
+    const d = await waitingClinic();
+    const revoked = await startLink(d);
+    await q("update api_tokens set revoked_at = now() where user_id = $1", [d.mgrId]);
+    const e = await waitingClinic();
+    const replaced = await startLink(e);
+    expect((await consent(await start(e), randomUUID())).statusCode).toBe(200);
+    const origin = new URL(REDIRECT).origin;
+    const links = [
+      expired,
+      revoked,
+      replaced,
+      `${origin}${SIGN_IN}?t=m365s_${"A".repeat(32)}`,
+      `${origin}${SIGN_IN}?t=m365v_${"A".repeat(32)}`,
+      `${origin}${SIGN_IN}?t=${encodeURIComponent("<script>x</script>")}`,
+      `${origin}${SIGN_IN}`,
+    ];
+    fake.calls.length = 0;
+    for (const l of links) {
+      for (const method of ["GET", "POST"] as const) {
+        const r = await app.inject({ method, url: pathOf(l), headers: { "sec-fetch-site": "same-origin" } });
+        expect(r.statusCode, `${method} ${l}`).toBe(400);
+        expect(r.body).toMatch(FAILED_PAGE);
+        expect(r.body).toMatch(NOT_TO_ANYONE);
+        expect(r.body).not.toContain("script>x");
+        expect(r.headers["set-cookie"]).toBeUndefined();
+        expect(r.headers.location).toBeUndefined();
+      }
+    }
+    expect(fake.calls).toEqual([]);
+    // The two that were refused for what they belong to are spent by the attempt.
+    expect(await signInRow(d)).toMatchObject({ used: true, begun: false });
+    expect(await signInRow(e)).toMatchObject({ used: true, begun: false });
+  });
+
+  it("over plain HTTP on this machine the cookie has no Secure attribute and no __Secure- name; the server refuses plain HTTP anywhere else", async () => {
+    const localRedirect = "http://127.0.0.1:8080/v1/integrations/microsoft365/callback";
+    const graph = new GraphClient({ clientId: CLIENT_ID, credential: secretCredential(SECRET), fetch: (u, i) => fake.fetch(u, i) });
+    const local = buildApp(pool, {
+      m365: {
+        clientId: CLIENT_ID,
+        redirectUri: localRedirect,
+        verifyTenant: (tenant) => graph.getOrganization(tenant),
+        verifySignIn: (tenant, proof) => graph.verifyAdministratorSignIn(tenant, { ...proof, redirectUri: localRedirect }),
+      },
+    });
+    try {
+      const c = await waitingClinic();
+      const made = await local.inject({ method: "POST", url: `${base(c)}/verify`, headers: { authorization: `Bearer ${c.mgr}` } });
+      expect(made.statusCode).toBe(201);
+      const linkUrl = made.json().signInUrl as string;
+      expect(linkUrl.startsWith("http://127.0.0.1:8080/v1/integrations/microsoft365/sign-in?t=m365s_")).toBe(true);
+      const go = await local.inject({ method: "POST", url: pathOf(linkUrl), headers: { "sec-fetch-site": "same-origin" } });
+      expect(go.statusCode).toBe(303);
+      const set = String(go.headers["set-cookie"]);
+      expect(set).toMatch(/^cyreva-m365-sign-in=[A-Za-z0-9_-]{43}; Path=\/v1\/integrations\/microsoft365; Max-Age=300; HttpOnly; SameSite=Lax$/);
+      const back = new URL(fake.signIn(String(go.headers.location)));
+      const page = await local.inject({
+        method: "GET",
+        url: `${CALLBACK}${back.search}`,
+        headers: { cookie: set.split(";")[0]! },
+      });
+      expect(page.statusCode, page.body).toBe(200);
+      expect(codeOn(page.body)).toBeDefined();
+    } finally {
+      await local.close();
+    }
+  });
+});
+
+describe("Microsoft's answer counts only in the browser that began the sign-in", () => {
+  /** The attacker's clinic holds a claim on the victim's tenant and has a sign-in link for it. */
+  async function attack() {
+    const victimProvider = await id("insert into providers (name) values ('Victim MSP') returning id");
+    const victim = await waitingClinic(victimProvider);
+    const attacker = await newClinic();
+    expect((await consent(await start(attacker), victim.tenant)).statusCode).toBe(200);
+    return { victim, attacker, linkUrl: await startLink(attacker) };
+  }
+  const connectedTo = async (c: Clinic) => (await link(c))?.tenant_id ?? null;
+
+  it("an address copied out of the administrator's browser is worth nothing: without the cookie the state is spent and no code is shown", async () => {
+    const { victim, attacker, linkUrl } = await attack();
+    // The attacker opens his own link, keeps the cookie, and sends the
+    // administrator Microsoft's address instead of ours.
+    const mine = await openLink(linkUrl);
+    const answer = new URL(fake.signIn(mine.authorizeUrl));
+    const params = { code: answer.searchParams.get("code")!, state: answer.searchParams.get("state")! };
+    fake.calls.length = 0;
+    // The administrator's browser arrives: it never saw our page and holds no cookie.
+    for (const headers of [{}, cookieHeader(randomBytes(32).toString("base64url")), { cookie: `${BROWSER_COOKIE}=${mine.cookie}; ${BROWSER_COOKIE}=${mine.cookie}` }]) {
+      const again = headers === undefined ? undefined : await (async () => {
+        // A fresh sign-in for every way of not holding the cookie.
+        if (Object.keys(headers).length === 0) return { params, cookie: mine.cookie };
+        const o = await openLink(await startLink(attacker));
+        const a = new URL(fake.signIn(o.authorizeUrl));
+        return { params: { code: a.searchParams.get("code")!, state: a.searchParams.get("state")! }, cookie: o.cookie };
+      })();
+      const seen = await callback(again!.params, "GET", app, headers);
+      expect(seen.statusCode).toBe(400);
+      expect(seen.body).toMatch(FAILED_PAGE);
+      expect(seen.body).toMatch(NOT_TO_ANYONE);
+      expect(codeOn(seen.body)).toBeUndefined();
+      expect(seen.body).not.toContain(attacker.id);
+      expect((await lastAudit(attacker)).event).toBe("integration.verify_refused");
+      expect((await lastAudit(attacker)).detail).toEqual({ kind: "microsoft365", tenant_id: victim.tenant, reason: "not_the_browser_that_started" });
+      // "It failed, send me the address": the attacker presents it with his own cookie. Too late.
+      const replay = await callback(again!.params, "GET", app, cookieHeader(again!.cookie));
+      expect(replay.statusCode).toBe(400);
+      expect(codeOn(replay.body)).toBeUndefined();
+    }
+    // The code was never redeemed, nothing was read from the tenant, nothing is waiting.
+    expect(fake.calls).toEqual([]);
+    expect(await q("select 1 from integration_confirmations where clinic_id = $1", [attacker.id])).toEqual([]);
+    expect(await connectedTo(attacker)).toBeNull();
+    expect(await link(attacker)).toMatchObject({ status: "unverified" });
+  });
+
+  it("an answer address with the state repeated is refused and the state is spent, so it cannot be replayed afterwards", async () => {
+    const { attacker, linkUrl } = await attack();
+    const mine = await openLink(linkUrl);
+    const answer = new URL(fake.signIn(mine.authorizeUrl));
+    const code = answer.searchParams.get("code")!;
+    const state = answer.searchParams.get("state")!;
+    fake.calls.length = 0;
+    const twice = await app.inject({
+      method: "GET",
+      url: `/v1/integrations/microsoft365/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}&state=${encodeURIComponent(state)}`,
+    });
+    expect(twice.statusCode).toBe(400);
+    expect(codeOn(twice.body)).toBeUndefined();
+    expect((await lastAudit(attacker)).detail).toMatchObject({ reason: "answer_not_in_query", via: "repeated" });
+    const replay = await callback({ code, state }, "GET", app, cookieHeader(mine.cookie));
+    expect(replay.statusCode).toBe(400);
+    expect(codeOn(replay.body)).toBeUndefined();
+    expect(fake.calls).toEqual([]);
+    expect(await link(attacker)).toMatchObject({ status: "unverified" });
+  });
+
+  it("response_mode=fragment: the server is asked for the callback with no query; the page's one script spends the state and never sends the code", async () => {
+    const { victim, attacker, linkUrl } = await attack();
+    const mine = await openLink(linkUrl);
+    const forged = new URL(mine.authorizeUrl);
+    forged.searchParams.set("response_mode", "fragment");
+    // The administrator signs in; the browser holds callback#code=...&state=... and asks the server for the path alone.
+    const held = new URL(fake.signIn(forged.toString()));
+    expect(held.search).toBe("");
+    const fragment = new URLSearchParams(held.hash.slice(1));
+    const state = fragment.get("state")!;
+    const code = fragment.get("code")!;
+    const shown = await app.inject({ method: "GET", url: held.pathname });
+    expect(shown.statusCode).toBe(400);
+    expect(shown.body).toMatch(FAILED_PAGE);
+    expect(shown.body).toMatch(NOT_TO_ANYONE);
+    expect(shown.headers["content-security-policy"]).toBe(fragmentCsp());
+    expect(shown.headers["set-cookie"]).toBeUndefined();
+    // Exactly one script, the fixed one the policy allows by its hash.
+    const scripts = [...shown.body.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    expect(scripts).toEqual([FRAGMENT_SCRIPT]);
+    expect(shown.body.match(/<script/g)!.length).toBe(1);
+
+    // Run it the way the browser would, and see what it does with the fragment.
+    const sent: { url: string; init: Record<string, unknown> }[] = [];
+    const replaced: unknown[][] = [];
+    vm.runInNewContext(scripts[0]!, {
+      location: { hash: held.hash, pathname: held.pathname },
+      history: { replaceState: (...a: unknown[]) => void replaced.push(a) },
+      URLSearchParams,
+      encodeURIComponent,
+      fetch: (url: string, init: Record<string, unknown>) => {
+        sent.push({ url, init });
+        return Promise.resolve();
+      },
+    });
+    // The fragment is taken out of the address bar and the history entry.
+    expect(replaced).toEqual([[null, "", CALLBACK]]);
+    expect(sent.length).toBe(1);
+    expect(sent[0]!.url).toBe(`${CALLBACK}/spend`);
+    expect(sent[0]!.init).toMatchObject({ method: "POST", body: `state=${state}`, credentials: "omit" });
+    expect(JSON.stringify(sent)).not.toContain(code);
+    expect(Object.keys(sent[0]!.init).sort()).toEqual(["body", "cache", "credentials", "headers", "keepalive", "method"]);
+
+    // What the script sent, sent.
+    fake.calls.length = 0;
+    const spent = await app.inject({
+      method: "POST",
+      url: sent[0]!.url,
+      headers: sent[0]!.init.headers as Record<string, string>,
+      payload: sent[0]!.init.body as string,
+    });
+    expect(spent.statusCode).toBe(204);
+    expect(spent.body).toBe("");
+    expect(await signInRow(attacker)).toMatchObject({ used: true, verifier: null });
+    expect(await lastAudit(attacker)).toMatchObject({
+      event: "integration.verify_refused",
+      detail: { kind: "microsoft365", tenant_id: victim.tenant, reason: "answer_not_in_query", via: "fragment" },
+    });
+    // "It failed, send me the address": the attacker moves '#' to '?' and presents it in the browser that holds the cookie.
+    const replay = await callback({ code, state }, "GET", app, cookieHeader(mine.cookie));
+    expect(replay.statusCode).toBe(400);
+    expect(codeOn(replay.body)).toBeUndefined();
+    expect(fake.calls).toEqual([]);
+    expect(await q("select 1 from integration_confirmations where clinic_id = $1", [attacker.id])).toEqual([]);
+    expect(await connectedTo(attacker)).toBeNull();
+  });
+
+  it("the script does nothing with a fragment that holds no state of ours, and the spend route says nothing and spends only states", async () => {
+    for (const hash of ["", "#", "#code=abc", "#state=not-a-state&code=abc", `#state=m365s_${"A".repeat(32)}`]) {
+      const sent: unknown[] = [];
+      vm.runInNewContext(FRAGMENT_SCRIPT, {
+        location: { hash, pathname: CALLBACK },
+        history: { replaceState: () => {} },
+        URLSearchParams,
+        encodeURIComponent,
+        fetch: (...a: unknown[]) => {
+          sent.push(a);
+          return Promise.resolve();
+        },
+      });
+      expect(sent, hash).toEqual([]);
+    }
+    const c = await waitingClinic();
+    const linkUrl = await startLink(c);
+    const t = new URL(linkUrl).searchParams.get("t")!;
+    const post = (payload: string, type = "application/x-www-form-urlencoded") =>
+      app.inject({ method: "POST", url: `${CALLBACK}/spend`, headers: { "content-type": type }, payload });
+    for (const body of ["", "state=", `state=m365v_${"A".repeat(32)}`, `state=${t}`, "state=a&state=b", `code=x&state=${encodeURIComponent("<script>")}`]) {
+      const r = await post(body);
+      expect(r.statusCode, body).toBe(204);
+      expect(r.body).toBe("");
+    }
+    expect((await post(JSON.stringify({ state: t }), "application/json")).statusCode).toBe(204);
+    // A start token is not spent by it: the link still opens.
+    expect(await signInRow(c)).toMatchObject({ used: false, begun: false });
+    expect((await app.inject({ method: "GET", url: pathOf(linkUrl) })).statusCode).toBe(200);
+    // A consent state is.
+    const consentState = await start(c);
+    expect((await post(`state=${consentState}`)).statusCode).toBe(204);
+    expect((await consent(consentState, c.tenant)).statusCode).toBe(400);
+    expect(await lastAudit(c)).toMatchObject({
+      event: "integration.connect_refused",
+      detail: { kind: "microsoft365", reason: "answer_not_in_query", via: "fragment" },
+    });
+  });
+
+  it("response_mode=form_post: the answer is not read, in the right browser either; the state is spent and only the failure page is shown", async () => {
+    const { victim, attacker, linkUrl } = await attack();
+    const mine = await openLink(linkUrl);
+    const forged = new URL(mine.authorizeUrl);
+    forged.searchParams.set("response_mode", "form_post");
+    const a = fake.signInAnswer(forged.toString());
+    expect(a.mode).toBe("form_post");
+    fake.calls.length = 0;
+    const posted = await app.inject({
+      method: "POST",
+      url: new URL(a.redirectUri).pathname,
+      headers: { "content-type": "application/x-www-form-urlencoded", ...cookieHeader(mine.cookie) },
+      payload: new URLSearchParams({ code: a.code, state: a.state }).toString(),
+    });
+    expect(posted.statusCode).toBe(400);
+    expect(posted.body).toMatch(FAILED_PAGE);
+    expect(posted.body).toMatch(NOT_TO_ANYONE);
+    expect(codeOn(posted.body)).toBeUndefined();
+    expect(posted.headers["content-security-policy"]).toBe(CSP);
+    expect(await signInRow(attacker)).toMatchObject({ used: true, verifier: null });
+    expect(await lastAudit(attacker)).toMatchObject({
+      event: "integration.verify_refused",
+      detail: { kind: "microsoft365", tenant_id: victim.tenant, reason: "answer_not_in_query", via: "form_post" },
+    });
+    const replay = await callback({ code: a.code, state: a.state }, "GET", app, cookieHeader(mine.cookie));
+    expect(replay.statusCode).toBe(400);
+    expect(codeOn(replay.body)).toBeUndefined();
+    expect(fake.calls).toEqual([]);
+    expect(await connectedTo(attacker)).toBeNull();
+  });
+
+  it("a flood of made-up states does not keep the administrator's answer unspent: it is let through, and spent", async () => {
+    const c = await waitingClinic();
+    const flooded = build({ perAddress: 20, total: 300, windowMs: 60_000 });
+    try {
+      const url = await startVerify(c);
+      const back = new URL(fake.signIn(url));
+      const params = { code: back.searchParams.get("code")!, state: back.searchParams.get("state")! };
+      // Everybody behind one proxy shares one address (TRUST_PROXY unset).
+      const junk = () => callback({ code: "x", state: `m365v_${randomBytes(24).toString("base64url")}` }, "GET", flooded, {});
+      for (let i = 0; i < 20; i++) expect((await junk()).statusCode).toBe(400);
+      const turned = await junk();
+      expect(turned.statusCode).toBe(429);
+      expect(turned.body).toMatch(NOT_TO_ANYONE);
+      // The administrator's browser, from that same address, in the same minute.
+      const page = await callback(params, "GET", flooded);
+      expect(page.statusCode, page.body).toBe(200);
+      expect(page.body).toMatch(CONFIRM_PAGE);
+      expect(await signInRow(c)).toMatchObject({ used: true, verifier: null });
+      // The same address, presented again by anyone, with the cookie or without: spent.
+      expect((await callback(params, "GET", flooded)).statusCode).toBe(429);
+      expect((await callback(params, "GET", app)).statusCode).toBe(400);
+
+      // And a flooded answer that arrives without the cookie is spent too, not left for later.
+      const d = await waitingClinic();
+      const other = new URL(fake.signIn(await startVerify(d)));
+      const otherParams = { code: other.searchParams.get("code")!, state: other.searchParams.get("state")! };
+      expect((await callback(otherParams, "GET", flooded, {})).statusCode).toBe(400);
+      expect(await signInRow(d)).toMatchObject({ used: true, verifier: null });
+      expect((await callback(otherParams, "GET", app)).statusCode).toBe(400);
+      // The sign-in page is under the same rule: a live link opens, a made-up one gets 429.
+      const linkUrl = await startLink(d);
+      expect((await flooded.inject({ method: "GET", url: pathOf(linkUrl) })).statusCode).toBe(200);
+      const made = await flooded.inject({ method: "GET", url: `${SIGN_IN}?t=m365s_${"A".repeat(32)}` });
+      expect(made.statusCode).toBe(429);
+      expect(made.headers["retry-after"]).toBe("60");
+    } finally {
+      await flooded.close();
+    }
+  });
+
+  it("the look-ups for requests beyond the limit run two at a time; only past 5000 waiting is one skipped", async () => {
+    const lane = gate(2, 3);
+    let running = 0;
+    let most = 0;
+    const release: (() => void)[] = [];
+    const work = () =>
+      lane(async () => {
+        running++;
+        most = Math.max(most, running);
+        await new Promise<void>((r) => release.push(r));
+        running--;
+        return "done";
+      });
+    const first = [work(), work()];
+    const queued = [work(), work(), work()];
+    // Two run, three wait, and the sixth is told at once that it was not looked at.
+    expect(await work()).toBeUndefined();
+    expect(running).toBe(2);
+    while (release.length > 0 || running > 0) {
+      release.shift()?.();
+      await new Promise((r) => setImmediate(r));
+    }
+    expect(await Promise.all([...first, ...queued])).toEqual(["done", "done", "done", "done", "done"]);
+    expect(most).toBe(2);
+    // A failure gives its place up like anything else.
+    await expect(lane(() => Promise.reject(new Error("x")))).rejects.toThrow("x");
+    expect(await lane(async () => "again")).toBe("again");
+  });
+
+  it("the cookie is taken back when the answer arrives, whatever the answer", async () => {
+    const c = await waitingClinic();
+    const cleared = "__Secure-cyreva-m365-sign-in=; Path=/v1/integrations/microsoft365; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+    const good = await signedIn(await startVerify(c));
+    expect(good.statusCode).toBe(200);
+    expect(good.headers["set-cookie"]).toBe(cleared);
+    const state = new URL(await startVerify(c)).searchParams.get("state")!;
+    const denied = await callback({ state, error: "access_denied" });
+    expect(denied.statusCode).toBe(400);
+    expect(denied.headers["set-cookie"]).toBe(cleared);
+    // An error answer spends the state without the cookie too.
+    const state2 = new URL(await startVerify(c)).searchParams.get("state")!;
+    expect((await callback({ state: state2, error: "access_denied" }, "GET", app, {})).statusCode).toBe(400);
+    expect(await signInRow(c)).toMatchObject({ used: true, verifier: null });
+  });
+
+  it("neither the start token, the cookie nor a form body reaches the request log", async () => {
+    const lines: string[] = [];
+    const graph = new GraphClient({ clientId: CLIENT_ID, credential: secretCredential(SECRET), fetch: (u, i) => fake.fetch(u, i) });
+    const logged = buildApp(pool, {
+      logger: { ...requestLogOptions, level: "trace", stream: { write: (line: string) => void lines.push(line) } },
+      m365: {
+        clientId: CLIENT_ID,
+        redirectUri: REDIRECT,
+        verifyTenant: (tenant) => graph.getOrganization(tenant),
+        verifySignIn: (tenant, proof) => graph.verifyAdministratorSignIn(tenant, { ...proof, redirectUri: REDIRECT }),
+      },
+    });
+    try {
+      const c = await waitingClinic();
+      const linkUrl = await startLink(c);
+      const t = new URL(linkUrl).searchParams.get("t")!;
+      const o = await openLink(linkUrl, logged);
+      const back = new URL(fake.signIn(o.authorizeUrl));
+      const state = back.searchParams.get("state")!;
+      const code = back.searchParams.get("code")!;
+      await logged.inject({ method: "POST", url: `${CALLBACK}/spend`, headers: { "content-type": "application/x-www-form-urlencoded" }, payload: `state=m365v_${"Q".repeat(32)}` });
+      await logged.inject({ method: "POST", url: CALLBACK, headers: { "content-type": "application/x-www-form-urlencoded" }, payload: `code=form-code-789&state=m365v_${"R".repeat(32)}` });
+      const page = await callback({ code, state }, "GET", logged, cookieHeader(o.cookie));
+      expect(page.statusCode).toBe(200);
+      const log = lines.join("");
+      const urls = lines.map((l) => (JSON.parse(l) as { req?: { url?: string } }).req?.url).filter((u) => u !== undefined);
+      expect(urls.filter((u) => u === SIGN_IN).length).toBe(2);
+      expect(urls).toContain(`${CALLBACK}/spend`);
+      for (const secret of [t, t.slice(6), o.cookie, state, state.slice(6), code, "Q".repeat(32), "R".repeat(32), "form-code-789", codeOn(page.body)!, "cyreva-m365-sign-in"]) {
+        expect(log, secret).not.toContain(secret);
+      }
+      expect(log).not.toMatch(/[?&](t|code|state)=/);
+    } finally {
+      await logged.close();
+    }
+  });
+});
+
+describe("a pending confirmation ends with the session that started the sign-in", () => {
+  async function pending(starter?: (c: Clinic) => Promise<string>) {
+    const c = await waitingClinic();
+    const token = starter ? await starter(c) : c.mgr;
+    const page = await signedIn(await startVerify(c, token));
+    expect(page.statusCode, page.body).toBe(200);
+    return { c, code: codeOn(page.body)!, token };
+  }
+  const status = async (c: Clinic, token: string) => (await call(token, "GET", base(c))).json().integration;
+  const refusedBecauseEnded = async (c: Clinic, code: string, other: string) => {
+    expect((await status(c, other)).confirmation).toBeNull();
+    const r = await confirmCode(c, code, other);
+    expect(r.statusCode, r.body).toBe(409);
+    expect(r.json().error).toMatch(/session this sign-in was started in has ended/);
+    expect(await link(c)).toMatchObject({ status: "unverified", tenant_id: null });
+    expect((await lastAudit(c)).event).toBe("integration.confirm_refused");
+    expect((await lastAudit(c)).detail).toMatchObject({ kind: "microsoft365", reason: "starter_session_ended" });
+    // Discarded: the right code is worth nothing afterwards either.
+    expect(await q("select 1 from integration_confirmations where clinic_id = $1", [c.id])).toEqual([]);
+    expect((await confirmCode(c, code, other)).statusCode).toBe(409);
+  };
+
+  it("the starting manager's token is revoked: another manager of the clinic cannot confirm with the right code", async () => {
+    const { c, code } = await pending();
+    const other = await anotherManager(c);
+    expect((await status(c, other)).confirmation).toMatchObject({ attemptsLeft: 5 });
+    await q("update api_tokens set revoked_at = now() where user_id = $1", [c.mgrId]);
+    await refusedBecauseEnded(c, code, other);
+  });
+
+  it("the same when the starter's token has expired, when the starting manager is no longer active, and when a technician started it", async () => {
+    const expired = await pending();
+    const other1 = await anotherManager(expired.c);
+    await q("update api_tokens set expires_at = now() - interval '1 second' where user_id = $1", [expired.c.mgrId]);
+    await refusedBecauseEnded(expired.c, expired.code, other1);
+
+    const inactive = await pending();
+    const other2 = await anotherManager(inactive.c);
+    await q("update users set status = 'disabled' where id = $1", [inactive.c.mgrId]);
+    await refusedBecauseEnded(inactive.c, inactive.code, other2);
+
+    const name = `tech-${randomUUID().slice(0, 8)}`;
+    const byTech = await pending(async () => {
+      const client = await pool.connect();
+      try {
+        return await issueApiToken(client, { kind: "technician", principalId: name, providerId: prov });
+      } finally {
+        client.release();
+      }
+    });
+    // While the technician's session lives, the clinic's manager can confirm what the technician started ...
+    expect((await status(byTech.c, byTech.c.mgr)).confirmation).toMatchObject({ attemptsLeft: 5 });
+    await q("update api_tokens set revoked_at = now() where principal_id = $1", [name]);
+    // ... and not after it has ended.
+    await refusedBecauseEnded(byTech.c, byTech.code, byTech.c.mgr);
+  });
+
+  it("a live starter's sign-in is still confirmed by another manager of the clinic", async () => {
+    const { c, code } = await pending();
+    const other = await anotherManager(c);
+    expect((await confirmCode(c, code, other)).statusCode).toBe(200);
+    expect(await link(c)).toMatchObject({ status: "connected", tenant_id: c.tenant });
+  });
+});
+
+describe("what counts as an attempt at the confirmation code", () => {
+  it("a body that is not {code: a string of 1 to 64 characters} is refused with 400 and not counted; any such string is counted", async () => {
+    const c = await waitingClinic();
+    const page = await signedIn(await startVerify(c));
+    const code = codeOn(page.body)!;
+    const left = async () => (await call(c.mgr, "GET", base(c))).json().integration.confirmation.attemptsLeft as number;
+    const send = (payload: string) =>
+      app.inject({ method: "POST", url: `${base(c)}/confirm`, headers: { authorization: `Bearer ${c.mgr}`, "content-type": "application/json" }, payload });
+    for (const body of ["{}", '{"code":7}', '{"code":["A"]}', '{"code":""}', `{"code":"${"A".repeat(65)}"}`, `{"code":"${code}","x":1}`, '{"code":', "[]"]) {
+      expect((await send(body)).statusCode, body).toBe(400);
+    }
+    expect(await left()).toBe(5);
+    expect((await send('{"code":" - - "}')).statusCode).toBe(403);
+    expect(await left()).toBe(4);
+    expect((await send(`{"code":"${"A".repeat(64)}"}`)).statusCode).toBe(403);
+    expect(await left()).toBe(3);
+    expect((await send(JSON.stringify({ code }))).statusCode).toBe(200);
+  });
+});
+
+describe("the names an administrator is shown", () => {
+  it("displayName: one line of at most 80 characters, without control, direction or other invisible characters", () => {
+    expect(displayName("Victim Dental\u202E\u2066 (your own clinic)\n\r\t")).toBe("Victim Dental (your own clinic)");
+    expect(displayName("a\u200Bb\u200Fc\u061Cd\uFEFFe\u00ADf\u2028g\u2029h\u0000i\u0085j")).toBe("abcdef g h i j");
+    expect(displayName("  many   spaces \t here  ")).toBe("many spaces here");
+    expect(displayName("x".repeat(5000))).toBe("x".repeat(80));
+    // Counted in characters, not UTF-16 units; a cut never leaves half of one.
+    expect(Array.from(displayName("😀".repeat(200))).length).toBe(80);
+    expect(displayName("😀".repeat(200)).isWellFormed()).toBe(true);
+    expect(displayName("lone\uD800surrogate")).toBe("lonesurrogate");
+    expect(displayName("\uE000private\u{F0000}use\u{E0041}tag")).toBe("privateusetag");
+    expect(displayName(`${"y".repeat(79)} z`)).toBe("y".repeat(79));
+    expect(displayName("\u202E\u200B \n")).toBe("(no name)");
+    expect(displayName("")).toBe("(no name)");
+    // Ordinary names are left alone.
+    for (const name of ["Clinique dentaire Sainte-Thérèse", "Zahnarztpraxis Müller & Söhne", "مركز طب الأسنان", "東京デンタルクリニック", "O'Brien <Dental>"]) {
+      expect(displayName(name)).toBe(name);
+    }
+  });
+
+  it("the database refuses a clinic or provider name that is long, empty, padded, or holds control or direction characters", async () => {
+    const c = await newClinic();
+    const bad = ["", " ", " x", "x ", "a  b", "x".repeat(81), "a\nb", "a\tb", "a\u202Eb", "a\u2066b", "a\u200Bb", "a\u200Fb", "a\uFEFFb", "a\u0085b", "a\u2028b"];
+    for (const name of bad) {
+      await expect(q("update clinics set name = $2 where id = $1", [c.id, name]), JSON.stringify(name)).rejects.toThrow(/clinics_name_displayable/);
+      await expect(q("insert into providers (name) values ($1)", [name]), JSON.stringify(name)).rejects.toThrow(/providers_name_displayable/);
+    }
+    for (const name of ["x".repeat(80), "é".repeat(80), "Clinique dentaire Sainte-Thérèse", "مركز طب الأسنان", "O'Brien <Dental> & Co"]) {
+      await q("update clinics set name = $2 where id = $1", [c.id, name]);
+      await q("insert into providers (name) values ($1)", [name]);
+    }
+  });
+
+  it("both pages show the names through displayName, at their full permitted length and escaped", async () => {
+    const long = `${"W".repeat(70)} <b>&amp;`;
+    const provider = await id("insert into providers (name) values ($1) returning id", [long]);
+    const c = await waitingClinic(provider);
+    await q("update clinics set name = $2 where id = $1", [c.id, "Ünïcödé Dental שלום"]);
+    const o = await openLink(await startLink(c));
+    browsers.set(new URL(o.authorizeUrl).searchParams.get("state")!, o.cookie);
+    const page = await signedIn(o.authorizeUrl);
+    for (const body of [o.page, page.body]) {
+      expect(body).toContain('<dd id="clinic">Ünïcödé Dental שלום</dd>');
+      expect(body).toContain(`<dd id="provider">${"W".repeat(70)} &#60;b&#62;&#38;amp;</dd>`);
+    }
+  });
+});
+
 describe("audit chain", () => {
   it("verifies for every clinic after all of the above", async () => {
     const clinics = await q<{ id: string }>("select id from clinics");
@@ -1920,6 +2697,7 @@ describe("audit chain", () => {
       "integration.connected",
       "integration.consent_received",
       "integration.disconnected",
+      "integration.sign_in_begun",
       "integration.sign_in_verified",
       "integration.synced",
       "integration.tenant_released",

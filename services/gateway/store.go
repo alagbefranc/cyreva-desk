@@ -35,10 +35,11 @@ var (
 	ErrTicketRate    = errors.New("device has opened too many tickets")
 	ErrTicketInvalid = errors.New("ticket subject or details not acceptable")
 	ErrNonceInvalid  = errors.New("nonce not acceptable")
-	// ErrBusy: the request could not be taken now: a lock wait or the
-	// request's deadline ran out, a deadlock that retrying did not clear, or
-	// too many requests of the same clinic are already waiting. Nothing was
-	// written.
+	// ErrBusy: the request could not be taken now: it found no place or no
+	// database connection before the request's deadline, a lock wait or the
+	// statement timeout ran out, a deadlock was not cleared by retrying, or
+	// too many requests of the same clinic or device are already waiting.
+	// Nothing was written.
 	ErrBusy = errors.New("busy, try again")
 )
 
@@ -75,7 +76,19 @@ const MaxFactKeysPerDevice = 128
 
 // Store is what the gateway needs from persistence. PGStore is the real
 // one; MemoryStore backs unit tests and database-free local runs.
+//
+// The context of a call carries the request's deadline. A store may give a
+// call up for it, returning ErrBusy or the context's error, only while the
+// call has written nothing and cannot write any more: before it is sent, or
+// when the database itself reports that it ended the call. A call that may
+// still commit must be waited for. The gateway answers both errors with 503,
+// which tells the device that nothing was written.
 type Store interface {
+	// EnrolClinic returns the clinic an enrolment with this token and key
+	// would go to, or ErrTokenInvalid if Enrol would refuse the token: it is
+	// unknown, has expired, or was used by a device with another key. It
+	// only reads and takes no lock. Enrol decides again.
+	EnrolClinic(ctx context.Context, token string, key ed25519.PublicKey) (string, error)
 	// Enrol atomically consumes a single-use token and creates the device
 	// in the token's clinic. It returns the new device ID. Repeating the
 	// call with the same token and key returns the same device. An unused
@@ -207,6 +220,21 @@ func (s *MemoryStore) IssueToken(clinicID string, ttl time.Duration, now time.Ti
 	defer s.mu.Unlock()
 	s.tokens[string(hashToken(token))] = &tokenRecord{clinicID: clinicID, expires: now.Add(ttl)}
 	return token
+}
+
+func (s *MemoryStore) EnrolClinic(_ context.Context, token string, key ed25519.PublicKey) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.tokens[string(hashToken(token))]
+	if !ok || !s.Now().Before(rec.expires) {
+		return "", ErrTokenInvalid
+	}
+	if rec.used {
+		if prev, ok := s.devices[rec.deviceID]; !ok || !prev.PublicKey.Equal(key) {
+			return "", ErrTokenInvalid
+		}
+	}
+	return rec.clinicID, nil
 }
 
 func (s *MemoryStore) Enrol(_ context.Context, token string, d Device) (string, error) {

@@ -28,16 +28,39 @@ Status: accepted for the skeleton; items marked "before pilot" are open
   and nothing queued before a switch-off is delivered after it.
 - The gateway bounds how long a request can wait on the database. A
   check-in, a ticket and an enrolment each start by waiting for their
-  clinic's audit lock (ADR 0008, "Lock order"). The gateway's database
-  sessions wait at most 5 seconds for a lock, all store calls of one request
-  share a 15 second deadline, at most two check-ins and tickets of one
-  clinic and two enrolments are in the database at a time, and the pool has
-  at least 8 connections unless the connection string sets its size. A
-  request that runs into a bound is answered 503
-  with `Retry-After: 5` and has written nothing. The agent does not read
+  clinic's audit lock (ADR 0008, "Lock order"). At most two check-ins and
+  tickets of one clinic and one enrolment into it are in the database at a
+  time, at most four requests of one device wait or run at a time, and the
+  pool has at least 8 connections unless the connection string sets its
+  size. A request waits at most 15 seconds for its turn and for a
+  connection. Once its call has been sent to the database the gateway does
+  not give it up: the call ends when the database answers, and the database
+  ends a lock wait after 5 seconds and any call after 12 (`lock_timeout`,
+  `statement_timeout`). So the slowest answer comes after 27 seconds, inside
+  the agent's 30 second timeout. A request that runs into one of these
+  bounds is answered 503 with `Retry-After: 5`, and a 503 always means that
+  nothing was written: either the call was never sent, or the database
+  reported that it ended the call and rolled it back. (Before, the request's
+  deadline also cut off a running call, and such a call could commit after
+  its 503.) If the connection to the database is lost during a call the
+  gateway cannot know, and answers 500, not 503. The agent does not read
   `Retry-After`: a failed check-in is tried again at the next interval, with
   its acknowledgements and results kept in the inbox, and `cyreva-agent
-  ticket` reports the failure and has to be run again.
+  ticket` reports the failure and has to be run again. After a 503 that is
+  safe; after a 500 or a timeout the ticket may exist.
+- Enrolment is the one route that needs no credential to try. The gateway
+  counts enrolment requests per source address (30 a minute by default,
+  then 429 with `Retry-After` unless the request carries a live token; IPv6
+  by /64). The
+  source is the address the connection comes from; `X-Forwarded-For` is
+  read only from a proxy named in `GATEWAY_TRUSTED_PROXIES`, from the right,
+  up to the first address that is not such a proxy. The count is kept in
+  the gateway process: it is per gateway instance, lost on restart, and
+  holds 50,000 sources; while that many are active, further sources are not
+  limited. A request that passes is checked and its token looked up
+  (`gateway_enrol_clinic`, a read that takes no lock) before it waits for
+  anything, so a made-up, expired or used token is refused with 401 at once
+  and cannot keep a real enrolment waiting.
 - The agent keeps an inbox file next to the identity file
   (`<identity name>.inbox.json`): the command IDs it still has to acknowledge
   and the IDs it has already seen, the commands it has received and not yet
@@ -151,8 +174,9 @@ Windows or macOS machine. The Linux rules are loaded by a test with the real
 table left alone); no test on any platform sends traffic through the rules.
 - All authentication failures get the same response.
 - The gateway connects to Postgres as `cyreva_gateway`, a role with no table
-  access. It can only call `gateway_enrol`, `gateway_device`,
-  `gateway_checkin` and `gateway_open_ticket` (ADR 0008), so a compromised
+  access. It can only call `gateway_enrol`, `gateway_enrol_clinic`,
+  `gateway_device`, `gateway_checkin` and `gateway_open_ticket` (ADR 0008),
+  so a compromised
   gateway cannot read clinic data or queue commands. It could open tickets
   in the name of enrolled devices, up to each device's hourly limit.
 

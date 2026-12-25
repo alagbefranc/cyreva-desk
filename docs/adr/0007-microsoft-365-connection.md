@@ -33,15 +33,17 @@ Graph and runs in our deployment.
   authorization code, and for one read of the tenant after a valid sign-in.
 - **Neither consent nor a sign-in connects anything.** A clinic is linked to
   a tenant only after a Global Administrator of that tenant has signed in,
-  the ID token has been validated, and the clinic's own manager has typed in
-  the one-time code that administrator was shown (see "Connecting a
-  clinic").
+  the ID token has been validated, Microsoft's answer has been presented by
+  the browser that started the sign-in on our own page, and the clinic's
+  own manager has typed in the one-time code that browser was shown (see
+  "Connecting a clinic").
 
 ## Connecting a clinic
 
 Three steps. The first two come back to the same callback address, which is
-the one redirect URI registered on the app. The third is an ordinary API
-call by the clinic's manager.
+the one redirect URI registered on the app; the second starts on a page of
+this API next to it. The third is an ordinary API call by the clinic's
+manager.
 
 Every state is tied to the API session that started it: the row stores the
 ID of the API token the caller used (`started_with`; never the token or its
@@ -99,22 +101,72 @@ After step 1:
 
 ### Step 2: a Global Administrator of that tenant signs in (connects nothing)
 
+The sign-in does not start at Microsoft. It starts on a page of this API,
+and Microsoft's answer counts only in the browser that pressed "continue"
+on that page.
+
 4. A manager or technician calls
    `POST /v1/clinics/<id>/integrations/microsoft365/verify`. It answers 409
-   unless a consent is waiting. The API makes a second state (prefix
-   `m365v_`), a nonce and a PKCE verifier, and returns the sign-in address
-   of **the claimed tenant's own authority**,
+   unless a consent is waiting. The API makes a one-time **start token**
+   (192 bits, prefix `m365s_`), stores only its hash with the clinic, the
+   caller, the caller's session, the claimed tenant, the hash of the consent
+   state it follows (`consent_state_hash`) and a 15-minute expiry, and
+   returns `signInUrl`: **an address of this API**,
+   `<public address>/v1/integrations/microsoft365/sign-in?t=<start token>`.
+   Microsoft's sign-in address is never returned to the manager, and neither
+   is a state. A start token is not a state: the callback does not accept it.
+5. Somebody opens that address.
+   `GET /v1/integrations/microsoft365/sign-in?t=...` shows a fixed page with
+   **the clinic's name and the provider's name** the link was made for, what
+   continuing will do (a sign-in as Global Administrator, then a code; with
+   the code the clinic's manager lets Cyreva Desk and that provider read the
+   organisation's accounts and devices and lock, unlock and sign out
+   accounts), the instruction to close the window if those are not their
+   clinic and provider, and the sentence that the address of this page must
+   not be sent to anyone. The GET changes nothing and sets nothing, so a
+   mail scanner or link preview does not use the link up. No HEAD route.
+6. The page's one button posts back to the same address.
+   `POST .../sign-in?t=...` (`integration_sign_in_begin`) exchanges the
+   start token, once, for what the sign-in needs: a state (192 bits, prefix
+   `m365v_`), a nonce, a PKCE verifier, and a random 256-bit
+   **browser-binding cookie**. The row then holds the hash of the state in
+   place of the start token's, the hash of the nonce, the verifier, and the
+   SHA-256 of the cookie, and expires **5 minutes** later (two table
+   constraints refuse a begun sign-in that lives longer, and a start later
+   than 15 minutes after the link was made). `integration.sign_in_begun` is
+   audited. The answer is a `303` to **the claimed tenant's own authority**,
    `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize`, with
-   `response_type=code`, `scope=openid`, `state`, `nonce`,
-   `code_challenge` (S256) and `prompt=select_account`. `common` and
-   `organizations` are never used here: at those, an administrator of any
-   tenant could answer. The sign-in state stores the hash of the consent
-   state it follows (`consent_state_hash`).
-5. The administrator signs in; Microsoft sends the browser to the callback
-   with `code` and `state`. For a sign-in state the callback:
-   - consumes the state (same rules as above), and refuses it unless the
-     consent that is waiting is the very one it was started after (same
-     consent state, not merely the same tenant);
+   `response_type=code`, `response_mode=query`, `scope=openid`, `state`,
+   `nonce`, `code_challenge` (S256) and `prompt=select_account`, and a
+   `Set-Cookie`:
+   `__Secure-cyreva-m365-sign-in=<value>; Path=/v1/integrations/microsoft365; Max-Age=300; HttpOnly; SameSite=Lax; Secure`.
+   (When `M365_REDIRECT_URI` is `http://`, which `server.ts` accepts for
+   127.0.0.1 and localhost only, the cookie is named `cyreva-m365-sign-in`
+   and has no `Secure`, because it would otherwise never come back.)
+   `common` and `organizations` are never used: at those, an administrator
+   of any tenant could answer. A POST that carries a `Sec-Fetch-Site`
+   header with any value but `same-origin` (a form on another site) is
+   answered with the page of step 5 and begins nothing. Nothing begins, and the link is spent, when the starter's
+   session has ended or the consent has been replaced.
+7. The administrator signs in; Microsoft sends the browser to the callback
+   with `code` and `state` in the query. For a sign-in state the callback:
+   - **spends the state because it was presented**, before anything else is
+     looked at (`integration_verify_consume`): a known, open sign-in state
+     is used up by a request without the cookie, with another browser's
+     cookie, with `error`, with no code, with the state given more than
+     once, and by a request that arrives while the address is over its rate
+     limit, short of the saturating flood described under "The browser
+     routes". The
+     verifier is erased in the same statement;
+   - goes on **only if the request carries the cookie whose hash was stored
+     in step 6**. Otherwise the function hands out neither the verifier nor
+     the nonce hash, `integration.verify_refused` is audited with
+     `not_the_browser_that_started`, and the answer is the failure page.
+     Microsoft is not called;
+   - takes the cookie back (`Max-Age=0`) whatever the outcome;
+   - refuses the state unless the starter's session is live and the consent
+     that is waiting is the very one the link was made after (same consent
+     state, not merely the same tenant);
    - redeems the code at the tenant's token endpoint with the app's
      credential and the PKCE verifier;
    - fetches the tenant's signing keys
@@ -133,19 +185,19 @@ After step 1:
    - calls `integration_sign_in_verified`, which refuses a tenant that is
      reserved for another clinic (409) and otherwise stores a **pending
      confirmation**: the tenant, its name, the administrator's object ID,
-     the hashes of the consent state and of this sign-in state, and the
-     hash of a one-time code. `integration.sign_in_verified` is audited
-     with the tenant ID, the administrator's object ID and
-     `connected: false`. The link stays `unverified`.
+     the hashes of the consent state and of this sign-in state, the session
+     the link was made with, and the hash of a one-time code.
+     `integration.sign_in_verified` is audited with the tenant ID, the
+     administrator's object ID and `connected: false`. The link stays
+     `unverified`.
    A refusal is audited as `integration.verify_refused` with one of a fixed
-   list of reasons (`not_global_administrator`, `wrong_tenant`,
-   `bad_signature`, `tenant_not_readable`, ...), never with anything from
-   the token.
-6. The callback answers with a fixed page for the administrator. It shows:
+   list of reasons (`not_the_browser_that_started`, `answer_not_in_query`,
+   `not_global_administrator`, `wrong_tenant`, `bad_signature`,
+   `tenant_not_readable`, ...), never with anything from the token.
+8. The callback answers with a fixed page for the administrator. It shows:
    - **the clinic's name and the provider's name the sign-in was started
-     for**, read from our database and HTML-escaped. This is the one place
-     where the administrator can see whom they are about to connect their
-     organisation to;
+     for**, a second time, read from our database, cleaned (see "Names")
+     and HTML-escaped;
    - **a one-time confirmation code**: 8 characters drawn with
      `crypto.randomInt` from 31 (`A`-`Z` and `2`-`9` without `I`, `L`, `O`,
      `0`, `1`), shown as `XXXX-XXXX`; about 40 bits;
@@ -153,33 +205,67 @@ After step 1:
      names are the ones expected, and to close the page otherwise.
    Nothing of the tenant is on the page: not its ID, not its name.
 
+**An answer that does not come in the query is never used.**
+
+- `response_mode=form_post`: `POST /v1/integrations/microsoft365/callback`
+  reads `state` from the form, spends that state (`integration_state_spend`),
+  audits `answer_not_in_query` (`via: form_post`) and shows the failure
+  page. The code in the form is not looked at, with or without the cookie.
+  (A cross-site POST does not carry a `SameSite=Lax` cookie anyway.)
+- `response_mode=fragment`: the browser keeps `#code=...&state=...` to
+  itself and asks the server for the callback with no query. The answer is
+  the failure page with one fixed inline script, the only script this API
+  serves, allowed by `script-src 'sha256-...'` in that page's
+  Content-Security-Policy (`connect-src 'self'`, everything else `'none'`).
+  The script reads `state` from the fragment, removes the fragment from the
+  address bar and the history entry (`history.replaceState`), and posts the
+  state, and nothing else, to
+  `POST /v1/integrations/microsoft365/callback/spend`, which spends it,
+  audits `answer_not_in_query` (`via: fragment`) and answers 204 with no
+  body whatever it was sent. The code is never read from a fragment, by the
+  script or by the server.
+- The failure page and the "too many requests" page both say: do not send
+  the address of this page, or of the page before it, to anyone, whoever
+  asks.
+
 The code is stored only as SHA-256 over a fixed label, the clinic ID and the
 code. It is not in the audit log, not in any API answer and not in the
 request log. A new sign-in replaces the pending confirmation and its code.
 
-What is stored for a sign-in state: the hash of the state, the tenant, the
-hash of the nonce, the hash of the consent state, and the PKCE verifier in
-clear text, because it has to be sent to Microsoft when the code is
-redeemed. The verifier is not a credential (it is useless without the
-authorization code and the app's own credential), the application role
-cannot read it back, and it is erased when the state is used, cancelled by
-a disconnect, or has expired. No access token, ID token, authorization
-code or nonce is stored.
+What is stored for a sign-in: before "continue", the hash of the start
+token, the tenant and the hash of the consent state. After it, the hash of
+the state (the start token's hash is overwritten), the hash of the nonce,
+the hash of the cookie, and the PKCE verifier in clear text, because it has
+to be sent to Microsoft when the code is redeemed. The verifier is not a
+credential (it is useless without the authorization code and the app's own
+credential), the application role can neither write nor read it (only
+`integration_sign_in_begin` writes it), and it is erased when the state is
+presented, spent, cancelled by a disconnect, or has expired. No access
+token, ID token, authorization code, nonce, start token or cookie value is
+stored.
 
 ### Step 3: the clinic's manager confirms
 
-7. The manager of that clinic calls
+9. The manager of that clinic calls
    `POST /v1/clinics/<id>/integrations/microsoft365/confirm` with
    `{"code": "XXXX-XXXX"}` (case, spaces and the hyphen are ignored). Only a
    manager token of that clinic is accepted: a technician and the AI
    operator get 403, another clinic's manager 404, and none of those counts
-   as an attempt. `integration_confirm` then, under the clinic's audit
-   lock:
+   as an attempt. A body that is not exactly one `code` that is a string of
+   1 to 64 characters gets 400 and is not counted either; every such string
+   is counted, also one of only spaces and hyphens.
+   `integration_confirm` then, under the clinic's audit lock:
    - refuses when there is no pending confirmation, or it is older than
      **10 minutes** (a table constraint refuses a longer life): 409;
    - refuses when the consent that is waiting is no longer the one the
      confirmation was made for (it compares the tenant and the consent
      state hash): 409;
+   - refuses, and discards the confirmation, when **the API session the
+     sign-in link was made with has ended**: that token revoked or expired,
+     or its holder no longer an active manager of the clinic or a
+     technician of its provider. 409, audited with `starter_session_ended`.
+     This holds whoever submits the code, another manager of the clinic
+     included;
    - on a wrong code counts the attempt: 403 with the attempts left. The
      **fifth** wrong code discards the confirmation; the administrator has
      to sign in again;
@@ -187,39 +273,97 @@ code or nonce is stored.
      tenant is reserved for it (the reservation trigger refuses a tenant
      another clinic took in the meantime: 409), and `integration.connected`
      is audited with the tenant, the administrator's object ID, who started
-     the sign-in and who confirmed (the actor).
+     the sign-in and who confirmed (the actor). If the clinic was connected
+     to another tenant, what that tenant synced is retired in the same
+     savepoint as the new link: a clinic that loses the new tenant to
+     another clinic in that moment (409) stays connected to its current
+     tenant with every synced account and device as it was.
    Refusals are audited as `integration.confirm_refused` with a reason and
    the attempts left, never with what was typed.
-8. The status route shows `confirmation: {expiresAt, attemptsLeft}` while
-   one is pending, and never the code.
+10. The status route shows `confirmation: {expiresAt, attemptsLeft}` while
+    one is pending and the session that started its sign-in is live, and
+    never the code.
 
 **The chain.** A link is made only when all of these belong to one clinic
 and follow one another: the consent state (started with a live session of
 that clinic's manager or its provider's technician), the waiting consent
-that names that state, the sign-in state that names that consent state, the
+that names that state, the sign-in link that names that consent state, the
+"continue" that turned the link into a state and a cookie, Microsoft's
+answer presented with that state by the browser holding that cookie, the
 validated sign-in for the tenant the consent claimed, the pending
-confirmation that names both states, and the confirmation by the clinic's
-manager. A newer consent callback, a newer sign-in, a disconnect or the end
-of the starter's session breaks it.
+confirmation that names both states and the session, and the confirmation
+by the clinic's manager. A newer consent callback, a newer sign-in or a
+disconnect breaks it at any point. The end of the session a step was
+started with breaks it too: the consent state's session until the consent
+callback, and the sign-in link's session from the link until the manager's
+confirmation.
 
-### The callback route
+### Names
 
-- A state that does not have the exact shape the API issues is refused with
-  400 before anything else happens: no database work, and no use of the
-  rate limit.
-- It is rate limited per client address and in total, in this process only
-  (default 20 per address and 300 in total per minute). A request that is
-  turned away does not count towards the total, so one address cannot use
-  up everyone's allowance by asking again and again.
+The clinic's and provider's names are the only thing on the two pages that
+tells an administrator whom they are connecting to. Migration 0007 puts a
+check constraint on `clinics.name` and `providers.name`: not empty, at most
+80 characters, no control characters or line and paragraph separators, none
+of a fixed list of invisible formatting characters (bidirectional marks,
+embeddings, overrides and isolates U+061C, U+200E, U+200F, U+202A-U+202E,
+U+2066-U+2069; zero-width and other U+200B-U+200D, U+2060-U+206F; U+00AD,
+U+180E, U+FEFF, U+FFF9-U+FFFB, tag characters U+E0000-U+E007F), no run of
+spaces and no space at either end. Names stored before are cleaned by the
+migration (an empty result becomes "Unnamed clinic" or "Unnamed provider"),
+and each changed clinic name is audited as
+`clinic.name_normalised_by_migration`. Before a name is written into a
+page, `displayName` in `services/api/src/m365.ts` filters it again by
+Unicode category (controls and separators to spaces; all of Cf, Cs, Co and
+Cn removed) and cuts it to 80 characters. What this does not do: it does
+not stop a name that is plain text and misleading ("IT Support", or another
+clinic's name), and it does not stop look-alike letters from another
+script. Clinic names are set by provisioning, not through any API route.
+
+### The browser routes
+
+`GET` and `POST /v1/integrations/microsoft365/sign-in`,
+`GET` and `POST /v1/integrations/microsoft365/callback`, and
+`POST /v1/integrations/microsoft365/callback/spend`. None takes a bearer
+token.
+
+- A state or start token that does not have the exact shape the API issues
+  is refused with 400 before anything else happens: no database work, and
+  no use of the rate limit.
+- **Rate limit.** Requests are counted per client address and in total, in
+  this process only (default 20 per address and 300 in total per minute). A
+  request that is turned away does not count towards the total. Within the
+  limit a request goes ahead. Beyond it:
+  - a `GET` of the callback or the sign-in page is answered 429 **unless
+    the state or start token it carries is live** (known, unused,
+    unexpired), which the API asks the database in one statement
+    (`integration_state_live`). A live one goes ahead as if there were no
+    limit, and so is spent in the usual way. Somebody else's flood of
+    made-up states therefore does not turn a real answer away or leave it
+    unspent, as long as fewer than 5000 over-limit look-ups are waiting
+    (see below);
+  - a `POST` to the callback or to `.../spend` spends its state all the
+    same.
+  These over-limit statements share two database connections and a queue of
+  at most 5000 waiting requests. Only when more than that are waiting at
+  once is a request answered 429 (or its POST ignored) without the look-up;
+  a real answer arriving in that moment is turned away unspent, and can be
+  presented again within its five minutes, by the browser holding the
+  cookie only. A database error during the look-up also gives 429.
+  What the limit still saves is the rest of the work a request with a
+  made-up state would cause; what it no longer saves is one indexed look-up
+  per such request.
 - The client address is the TCP peer unless `TRUST_PROXY` is set
   (`services/api/src/proxy.ts`): a number of proxy hops (1-16), or a
   comma-separated list of at most 32 proxy addresses or CIDR ranges.
   - Behind a reverse proxy without it, every caller has the proxy's address
     and they all share the allowance of one address (20 a minute by
-    default). That is still the default. The API cannot see a proxy, so it
-    warns in its log at start when `M365_REDIRECT_URI` is an `https://`
-    address (it serves plain HTTP itself, so something in front of it
-    terminates TLS) and `TRUST_PROXY` is unset; it does not refuse to start.
+    default): there is no limit per caller, and once anyone has used the
+    allowance up, every well-formed request from anyone costs the look-up
+    above. Live states and links are still answered. That is still the
+    default. The API cannot see a proxy, so it warns in its log at start
+    when `M365_REDIRECT_URI` is an `https://` address (it serves plain HTTP
+    itself, so something in front of it terminates TLS) and `TRUST_PROXY`
+    is unset; it does not refuse to start.
   - The server stops with a one-line message, before it listens, on a value
     it cannot read, on `true`, on any range wider than /8 in IPv4 or IPv6
     (`0.0.0.0/0`, `::/0`, and pairs such as `0.0.0.0/1,128.0.0.0/1`), on
@@ -230,22 +374,40 @@ of the starter's session breaks it.
     those proxies. A caller that connects directly is believed for that
     many hops of whatever `X-Forwarded-For` it sends, and can so pick the
     address it is counted under. Prefer the list of proxy addresses.
-- It answers with one of four fixed pages: consent recorded and more steps
-  needed (200), signed in and waiting for the manager's confirmation (200),
-  not connected (400, 403, 409, 502 or 503), and too many requests (429).
-  Nothing from the request is put into a page; the confirmation page holds
-  the clinic's and provider's names from our database, escaped, and the
-  code. The route never redirects. For a consent callback the
-  status depends on the state and the shape of the request only (200, 400,
-  or 409 when the state was spent in the same moment), never on the tenant
-  named. 403 and 502 are answered only for a sign-in state.
-- **The request log holds no query string.** `server.ts` logs each request
-  with its method and path only (`services/api/src/logging.ts`): `code`,
-  `state`, `tenant` and every other parameter, on this route and on all
-  others, is cut off before the line is written. The `authorization` header
-  is not logged either. This is true of the API's own log; a reverse proxy
-  or load balancer in front of it keeps its own access log, and that one
-  must be configured not to record query strings for this path.
+- The pages are fixed text: consent recorded and more steps needed (200),
+  the sign-in page (200), signed in and waiting for the manager's
+  confirmation (200), not connected (400, 403, 409, 502 or 503), not
+  connected with the fragment script (400, for a callback `GET` with no
+  `state` in its query), and too many requests (429). Nothing from the
+  request is put into a page, not even the start token (the sign-in page's
+  form posts to the address it was opened with); the sign-in page and the
+  confirmation page hold the clinic's and provider's names from our
+  database, cleaned and escaped, and the confirmation page the code. Every
+  page is sent with `Cache-Control: no-store`, `Referrer-Policy:
+  no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy of
+  `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action
+  'none'`, except that the sign-in page has `form-action 'self'
+  https://login.microsoftonline.com` and the fragment page allows its one
+  script by hash and `connect-src 'self'`.
+- The callback never redirects. The one redirect of these routes is the
+  303 of `POST .../sign-in`, always to
+  `https://login.microsoftonline.com/<tenant>/oauth2/v2.0/authorize`. For a
+  consent callback the status depends on the state and the shape of the
+  request only (200, 400, or 409 when the state was spent in the same
+  moment), never on the tenant named. 403 and 502 are answered only for a
+  sign-in state presented with its cookie.
+- The form parser these routes need (`application/x-www-form-urlencoded`,
+  kept as text) is registered for them alone; every other route of the API
+  still refuses that content type.
+- **The request log holds no query string, no header and no body.**
+  `server.ts` logs each request with its method and path only
+  (`services/api/src/logging.ts`): `code`, `state`, `tenant`, the start
+  token `t` and every other parameter, on these routes and on all others,
+  is cut off before the line is written, and the `cookie` and
+  `authorization` headers are not among the fields written. This is true of
+  the API's own log; a reverse proxy or load balancer in front of it keeps
+  its own access log, and that one must be configured not to record query
+  strings for these paths.
 
 ### One tenant, one clinic
 
@@ -264,9 +426,10 @@ of the starter's session breaks it.
   `integration_confirm`, `integration_disconnect` and
   `integration_release_tenant`. `integration_sign_in_verified` writes only
   the pending confirmation, a table no role can read or write directly.
-- A disconnect spends every state still open for the clinic, of both kinds,
-  and drops a waiting consent and a pending confirmation: a consent, sign-in
-  or code used after the disconnect does not reconnect the clinic.
+- A disconnect spends every state and sign-in link still open for the
+  clinic and drops a waiting consent and a pending confirmation: a consent,
+  link, sign-in or code used after the disconnect does not reconnect the
+  clinic.
 
 ### To check against Microsoft's documentation
 
@@ -275,6 +438,14 @@ the app is registered:**
 
 - the authorize endpoint `/<tenant>/oauth2/v2.0/authorize` and its
   parameters, including `prompt=select_account` and `response_mode=query`;
+- what Microsoft does with `response_mode=fragment` and
+  `response_mode=form_post` on a code request for a confidential client
+  (we assume it honours both, and built for both), and that it never adds
+  parameters to the registered redirect URI that would change its path;
+- that the browser sends a `SameSite=Lax` cookie on the redirect back from
+  Microsoft (a top-level `GET` navigation), also after an interactive
+  sign-in with several steps, in the browsers clinics use. If one does
+  not, the sign-in fails closed with the failure page;
 - the token endpoint `/<tenant>/oauth2/v2.0/token` for
   `grant_type=authorization_code` with `code_verifier`, for a confidential
   client using a secret or a certificate assertion, and that it returns
@@ -297,35 +468,100 @@ the app is registered:**
 
 ### What verification still does not prove
 
-What the three steps establish: a Global Administrator of the tenant
-completed a sign-in that this clinic started; that administrator was shown
-this clinic's and this provider's names; and somebody who saw that page
-passed its code to this clinic's manager within ten minutes.
+What the three steps establish, in the order they happen:
 
-What they do not establish:
+1. Somebody opened the sign-in link in a browser and pressed "continue" on
+   a page that showed this clinic's and this provider's names. (With one
+   exception: see "The first page can be skipped" below.)
+2. A Global Administrator of the tenant completed, at Microsoft, the
+   sign-in that "continue" started.
+3. Microsoft's answer was presented to this API, in the query string, by
+   **the browser that pressed "continue"**, within five minutes, and before
+   anybody else presented that state. Only that browser was shown the page
+   with the clinic's and provider's names and the code.
+4. Somebody who has the code passed it to a manager of this clinic within
+   ten minutes, while the session that asked for the link was still live.
 
-- **That the administrator read the page.** A manager of clinic A can still
-  send clinic B's Global Administrator a sign-in link. B's administrator
-  then sees "Clinic A, provider X" and a code. If they read the code out to
-  A's manager anyway, B's tenant is linked to clinic A. The names on the
-  page are the only thing that tells them not to, and a clinic can be named
-  to mislead ("IT Support"); clinic names are set by the provider and are
-  not checked against anything.
-- **That the administrator's browser is the manager's.** Nothing ties the
-  sign-in to a browser session of ours; there is no human sign-in to Cyreva
-  Desk yet (API callers use bearer tokens). The code is the binding.
+So the code is no longer given to whoever presents the redirect address. An
+address copied out of the administrator's browser, or sent on by the
+administrator ("it failed, send me the address"), is worth nothing in
+another browser, and has normally been used up by the administrator's own
+browser before it can be copied.
+
+What they do **not** establish:
+
+- **That the person who pressed "continue" is the person who signed in at
+  Microsoft, when the two cooperate or share a browser.** Steps 1 and 3 are
+  tied to one browser; step 2 happens at Microsoft and is tied to it only
+  through the state. An attacker who presses "continue" in his own browser
+  holds the cookie; he can then send the victim's administrator Microsoft's
+  address. Three things have to go his way after that, all inside the five
+  minutes: the administrator signs in at an address that did not come from
+  our page; the administrator's own browser does **not** deliver the answer
+  to this API (if it does, the state is spent and the administrator sees
+  the failure page); and the administrator sends the resulting address to
+  the attacker, against what the page says. The second happens when
+  - the attacker floods the callback hard enough that more than 5000
+    over-limit look-ups are waiting when the administrator's answer
+    arrives: it is then answered 429 unlooked-at and the state stays open.
+    A reviewer reproduced this against the real server process; it needs a
+    sustained flood during the administrator's sign-in; or
+  - the administrator's browser cannot reach this API at that moment (no
+    route, a filter, a proxy error), so the address with `code` and `state`
+    stays in the address bar unused; or
+  - the attacker changed `response_mode` to `fragment` **and** the fragment
+    page's script did not run or could not reach `.../callback/spend`
+    (scripts disabled, an extension that blocks inline scripts, a network
+    filter). With the script running, the state is spent and the fragment
+    is removed from the address bar before it can be copied.
+  In those cases the attacker presents the address in the browser that
+  holds the cookie and is shown the code, and the administrator never saw a
+  page of ours with the names. We cannot close this without the answer
+  reaching us: nothing in a redirect address says which browser Microsoft
+  gave it to. What limits it is five minutes, one use, and the sentence on
+  our pages. That Microsoft honours `response_mode=fragment` for this kind
+  of request is our assumption; the fake does.
+- **That the administrator read either page, or did not knowingly go
+  along.** This is the case that remains when everything above works as
+  built. A manager of clinic A sends clinic B's Global Administrator the
+  sign-in link. B's administrator opens it in their own browser, is shown
+  "Clinic A, provider X" and what continuing does, presses "continue",
+  signs in, is shown "Clinic A, provider X" again with a code and the
+  sentence that whoever sent them here would get access to their
+  organisation's accounts, and reads the code out to A's manager anyway.
+  B's tenant is then linked to clinic A. Nothing in this code stops an
+  administrator who does that, whether they were deceived (a clinic can be
+  named to mislead; see "Names") or agreed. The two pages are the only
+  defence, and the audit log names the administrator's object ID, who made
+  the link and who confirmed.
+- **The first page can be skipped.** `POST .../sign-in` tells a form on
+  another site by its `Sec-Fetch-Site` header and begins nothing for it. A browser that does not send
+  that header (old ones) can be made, by a page the attacker controls, to
+  post the form without showing our page: the cookie is then set in the
+  administrator's browser and it goes straight to Microsoft. The
+  administrator still gets the confirmation page with the names and the
+  warning before any code exists, in their own browser; they have seen the
+  names once instead of twice.
+- **That nobody else can use the administrator's browser.** Whoever
+  controls that browser (malware, an extension, a shared profile) holds the
+  cookie and sees the page.
 - **That the consent came from the tenant.** The consent callback is
   unsigned and counts as a claim only. What stands in for it is the
   `/organization` read after the sign-in, which shows that the tenant has
   let our app in at some time, not that it did so for this clinic. A tenant
   that consented for its real clinic can therefore be claimed by another
-  clinic without a second consent; the sign-in and the code are what stop
-  that.
+  clinic without a second consent; the sign-in, the browser binding and the
+  code are what stop that.
 - **Guessing.** A manager who got a victim administrator to sign in, but not
   to hand over the code, has five guesses at about 40 bits per sign-in.
 - **Who of a clinic's managers confirms.** Any manager of the clinic may
-  start and confirm; the audit log names who started the sign-in, which
-  administrator signed in, and who confirmed.
+  start and confirm, and one may confirm what another (or a technician of
+  the provider) started, as long as the starter's session is live; the
+  audit log names who started the sign-in, which administrator signed in,
+  and who confirmed.
+- **Anything about a human signed in to Cyreva Desk.** There is no human
+  sign-in yet (API callers use bearer tokens), so the cookie binds
+  Microsoft's answer to a browser, not to a person or to the manager.
 
 What is **not built**:
 
@@ -542,6 +778,12 @@ than this code uses.
 
 ## Not built, not verified
 
+- A callback request with any well-formed sign-in state takes the binding
+  cookie back, so a third party who gets the administrator's browser to open
+  such an address during the sign-in makes that sign-in fail (it has to be
+  started again; nothing is linked). The cookie should be taken back only
+  for the state it belongs to.
+
 - **Never run against real Microsoft 365.** See the top of this record.
 - The administrator sign-in is built and tested against the fake only. Its
   endpoints, claims and role ID are listed under "To check against
@@ -569,10 +811,17 @@ than this code uses.
   clinic's administrator must remove the enterprise application themselves.
 - Credential rotation without a restart; alerting on a link stuck in
   `error`; any web page for this; Google Workspace; Defender.
-- The callback's rate limit is per API process, not shared between
+- The browser routes' rate limit is per API process, not shared between
   processes, and is by address: many addresses can still use up the total.
-  With `TRUST_PROXY` unset behind a proxy (the default) all callers share
-  one address's allowance; the API only warns about it.
+  Using it up no longer turns a live state or link away (see "The browser
+  routes"); it makes every further well-formed request cost one database
+  look-up, through two connections. With `TRUST_PROXY` unset behind a proxy
+  (the default) all callers share one address's allowance; the API only
+  warns about it.
+- A way to stop a sign-in whose answer never reached us from being
+  presented by the person who started it (see "What verification still
+  does not prove"), and any binding of the sign-in to a human signed in to
+  Cyreva Desk.
 - The command deadline is enforced by the connector's own clock. A process
   that is frozen for longer than the lease in the middle of a Graph call is
   reported as interrupted; its late result is accepted afterwards, but

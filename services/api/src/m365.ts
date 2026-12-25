@@ -1,15 +1,17 @@
 /**
- * Microsoft 365 connection routes. Connecting takes three steps; the first
- * two end at the same callback route:
+ * Microsoft 365 connection routes. Connecting takes three steps:
  *   1. admin consent: an administrator of some tenant lets the app in. The
  *      callback that reports it is not signed, so the tenant it names is a
  *      claim by whoever holds the state. It is recorded as unverified and
  *      nothing else happens: nothing is read from Microsoft, synced or
  *      acted on, and the answer never depends on the tenant.
  *   2. sign-in: a Global Administrator of that same tenant signs in (OpenID
- *      Connect, authorization code with PKCE). That still connects nothing.
- *      The administrator is shown the clinic and provider the sign-in was
- *      started for, and a one-time confirmation code.
+ *      Connect, authorization code with PKCE). The sign-in starts on a page
+ *      of ours, which names the clinic and its provider and sets a cookie in
+ *      that browser; Microsoft's answer counts only when it is presented by
+ *      the browser that holds the cookie. That still connects nothing. The
+ *      administrator is shown the clinic and provider again, and a one-time
+ *      confirmation code.
  *   3. confirmation: the clinic's manager, signed in to this API, submits
  *      that code. Only then is the clinic connected and the tenant reserved.
  * Also here: status, disconnect, releasing a tenant reservation, and the
@@ -18,7 +20,7 @@
  */
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { hashToken, newToken, withScope } from "@cyreva/db";
-import { SignInError, adminConsentUrl, isGuid, newPkce, signInUrl } from "@cyreva/m365";
+import { LOGIN_ORIGIN, SignInError, adminConsentUrl, isGuid, newPkce, signInUrl } from "@cyreva/m365";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type pg from "pg";
 import type { Principal } from "./app.ts";
@@ -46,8 +48,11 @@ export interface M365Options {
     proof: { code: string; codeVerifier: string; nonceSha256: Buffer },
   ) => Promise<{ objectId: string | null }>;
   /**
-   * Callback requests admitted per window, per client address and in total.
-   * A request that is turned away does not count towards the total.
+   * Requests to the callback and the sign-in page admitted per window
+   * without a look at the database, per client address and in total. Beyond
+   * it, a request is turned away unless the state or start token it carries
+   * is a live one. A request that is turned away does not count towards the
+   * total.
    */
   callbackLimit?: { perAddress: number; total: number; windowMs: number };
 }
@@ -72,15 +77,20 @@ export interface M365Context {
 const KIND = "microsoft365";
 // "m365_" starts an admin-consent state, "m365v_" a sign-in state.
 const STATE = /^m365(v?)_[A-Za-z0-9_-]{32}$/;
+// The one-time token in the address of our own sign-in page. Never a state.
+const START = /^m365s_[A-Za-z0-9_-]{32}$/;
 const MAX_TRACKED_ADDRESSES = 50_000;
 const DEFAULT_CALLBACK_LIMIT = { perAddress: 20, total: 300, windowMs: 60_000 };
 const NOT_CONFIGURED = { status: 503, body: { error: "the Microsoft 365 connection is not configured on this server" } };
+const ROUTES = "/v1/integrations/microsoft365";
+/** How long a sign-in may take from "continue" on our page to Microsoft's answer; the database refuses more. */
+export const SIGN_IN_SECONDS = 300;
 
-// The callback answers a browser, not an API client. Three pages are fixed
-// text. The fourth, shown after an administrator's sign-in, also carries the
-// names of the clinic and its provider (from our database, HTML-escaped) and
-// the confirmation code made here. Nothing from the request, and nothing
-// about the Microsoft tenant, is ever written into a page.
+// These routes answer a browser, not an API client. Every page is fixed
+// text. Two of them also carry the names of the clinic and its provider
+// (from our database, cleaned and HTML-escaped), and one of those the
+// confirmation code made here. Nothing from the request, and nothing about
+// the Microsoft tenant, is ever written into a page.
 const page = (title: string, body: string) =>
   `<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><title>${title}</title></head>` +
   `<body><h1>${title}</h1>${body}</body></html>\n`;
@@ -92,6 +102,26 @@ const PAGE_CONSENT = page(
 
 export function escapeHtml(text: string): string {
   return text.replace(/[&<>"'`]/g, (ch) => `&#${ch.charCodeAt(0)};`);
+}
+
+export const DISPLAY_NAME_MAX = 80;
+/**
+ * A clinic's or provider's name as it may be shown to somebody deciding
+ * whom to trust: one line of at most 80 characters. Control characters and
+ * line separators become spaces; every Unicode format character (the
+ * bidirectional marks, embeddings, overrides and isolates, zero-width
+ * characters), lone surrogates, private-use and unassigned characters are
+ * removed. The database refuses most of this at the door (migration 0007);
+ * this is the second look, and the only one for the Unicode categories.
+ */
+export function displayName(name: string): string {
+  const line = name
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")
+    .replace(/[\p{Cf}\p{Cs}\p{Co}\p{Cn}]/gu, "")
+    .replace(/ +/g, " ")
+    .trim();
+  const cut = Array.from(line).slice(0, DISPLAY_NAME_MAX).join("").trim();
+  return cut === "" ? "(no name)" : cut;
 }
 
 // No 0, 1, I, L or O: the code is read out or typed by hand.
@@ -114,6 +144,36 @@ export function normaliseConfirmationCode(typed: string): string {
 const codeHash = (clinicId: string, code: string) =>
   createHash("sha256").update(`m365-confirmation:${clinicId.toLowerCase()}:${code}`).digest();
 
+const NOT_TO_ANYONE =
+  "<p><strong>Do not send the address of this page, or of the page before it, to anyone, whoever asks.</strong> " +
+  "Nobody at Cyreva or at your IT provider needs it, and a person who has it may be able to finish the connection in your place.</p>";
+
+const names = (clinicName: string, providerName: string) =>
+  `<dl><dt>Clinic</dt><dd id="clinic">${escapeHtml(displayName(clinicName))}</dd>` +
+  `<dt>IT provider</dt><dd id="provider">${escapeHtml(displayName(providerName))}</dd></dl>`;
+
+/**
+ * The page a sign-in link opens, before anything is sent to Microsoft. It
+ * says whom the link was made for and what continuing does. The form posts
+ * back to the address the page was opened with, so the start token is not
+ * written into the page.
+ */
+function startPage(clinicName: string, providerName: string): string {
+  return page(
+    "Connect Microsoft 365 to Cyreva Desk?",
+    "<p>This link was made in Cyreva Desk for:</p>" +
+      names(clinicName, providerName) +
+      "<p>If you continue, you are asked to sign in to Microsoft as a Global Administrator of your organisation. " +
+      "You are then shown a code. When this clinic's manager enters that code in Cyreva Desk, Cyreva Desk and this IT provider " +
+      "can read your organisation's accounts and managed devices, and can lock, unlock and sign out accounts.</p>" +
+      "<p>If that is not your clinic and your IT provider, close this window: whoever sent you the link is trying to get " +
+      "access to your organisation's accounts.</p>" +
+      "<p>Continue in this browser, on this computer, and finish the sign-in within 5 minutes. The answer is accepted from this browser only.</p>" +
+      '<form method="post"><button id="continue" type="submit">Continue to the Microsoft sign-in</button></form>' +
+      NOT_TO_ANYONE,
+  );
+}
+
 /**
  * The page for the administrator who just signed in. It says whom the
  * sign-in was started for, so that an administrator who was sent the link by
@@ -125,8 +185,7 @@ function confirmationPage(clinicName: string, providerName: string, code: string
   return page(
     "Confirm this connection in Cyreva Desk",
     "<p>Microsoft 365 is <strong>not connected yet</strong>. This sign-in was started in Cyreva Desk for:</p>" +
-      `<dl><dt>Clinic</dt><dd id="clinic">${escapeHtml(clinicName)}</dd>` +
-      `<dt>IT provider</dt><dd id="provider">${escapeHtml(providerName)}</dd></dl>` +
+      names(clinicName, providerName) +
       "<p>If that is not your clinic and your provider, close this window and give the code below to nobody: " +
       "whoever sent you here would get access to your organisation's accounts.</p>" +
       `<p>Confirmation code: <code id="code">${shown}</code></p>` +
@@ -135,16 +194,49 @@ function confirmationPage(clinicName: string, providerName: string, code: string
 }
 const PAGE_FAILED = page(
   "Microsoft 365 was not connected",
-  "<p>The connection could not be completed. Start it again from Cyreva Desk; a connection link works once and for 15 minutes.</p>",
+  "<p>The connection could not be completed. Start it again from Cyreva Desk; a connection link works once and for a few minutes only.</p>" +
+    NOT_TO_ANYONE,
 );
-const PAGE_BUSY = page("Too many requests", "<p>Please wait a minute and try again.</p>");
+const PAGE_BUSY = page("Too many requests", "<p>Please wait a minute and start the connection again from Cyreva Desk.</p>" + NOT_TO_ANYONE);
 
-function sendPage(reply: FastifyReply, status: number, html: string): FastifyReply {
+/**
+ * The script of the page below, and the only script this API ever serves.
+ * Microsoft's answer is accepted in the query string only. If it arrived in
+ * the fragment (somebody changed response_mode in the sign-in address), the
+ * server never sees it: this script takes the state out of the fragment,
+ * removes the fragment from the address bar and the history entry, and hands
+ * the state in to be spent. It never reads or sends the code. It is fixed
+ * text; the page's Content-Security-Policy allows it by its SHA-256.
+ */
+export const FRAGMENT_SCRIPT =
+  "(function(){" +
+  'var h=location.hash||"";' +
+  "if(h.length<2)return;" +
+  'var s=null;try{s=new URLSearchParams(h.slice(1)).get("state")}catch(e){}' +
+  'try{history.replaceState(null,"",location.pathname)}catch(e){}' +
+  "if(!s||!/^m365v?_[A-Za-z0-9_-]{32}$/.test(s))return;" +
+  `try{fetch("${ROUTES}/callback/spend",{method:"POST",` +
+  'headers:{"content-type":"application/x-www-form-urlencoded"},body:"state="+encodeURIComponent(s),' +
+  'credentials:"omit",cache:"no-store",keepalive:true}).catch(function(){})}catch(e){}' +
+  "})();";
+const FRAGMENT_SCRIPT_HASH = createHash("sha256").update(FRAGMENT_SCRIPT).digest("base64");
+// Served when the callback is requested with no state in its query: a wrong
+// address, or an answer that Microsoft put into the fragment.
+const PAGE_FRAGMENT = PAGE_FAILED.replace("</body>", `<script>${FRAGMENT_SCRIPT}</script></body>`);
+
+const CSP_PLAIN = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+// The start page's form posts to this API, which answers with a redirect to Microsoft's sign-in.
+const CSP_START = `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' ${LOGIN_ORIGIN}`;
+const CSP_FRAGMENT =
+  `default-src 'none'; script-src 'sha256-${FRAGMENT_SCRIPT_HASH}'; connect-src 'self'; ` +
+  "frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+function sendPage(reply: FastifyReply, status: number, html: string, csp = CSP_PLAIN): FastifyReply {
   return reply
     .status(status)
     .header("content-type", "text/html; charset=utf-8")
     .header("cache-control", "no-store")
-    .header("content-security-policy", "default-src 'none'; frame-ancestors 'none'")
+    .header("content-security-policy", csp)
     .header("x-content-type-options", "nosniff")
     .header("x-frame-options", "DENY")
     .header("referrer-policy", "no-referrer")
@@ -187,6 +279,45 @@ function single(query: Record<string, unknown>, name: string): string | undefine
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 /**
+ * The browser-binding cookie of a sign-in, if the request carries exactly
+ * one of the right shape. Its name starts with "__Secure-" wherever the API
+ * is reached over HTTPS, so that a page served over plain HTTP cannot set it.
+ */
+const BROWSER_COOKIE_VALUE = /^[A-Za-z0-9_-]{43}$/;
+function cookieValue(req: FastifyRequest, name: string): string | undefined {
+  const header = req.headers.cookie;
+  if (typeof header !== "string" || header.length > 8192) return undefined;
+  const found: string[] = [];
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq !== -1 && part.slice(0, eq).trim() === name) found.push(part.slice(eq + 1).trim());
+  }
+  return found.length === 1 && BROWSER_COOKIE_VALUE.test(found[0]!) ? found[0] : undefined;
+}
+
+/** At most `width` of these run at once; at most `waiting` more wait. Beyond that the answer is undefined. */
+export function gate(width: number, waiting: number) {
+  let running = 0;
+  const queue: (() => void)[] = [];
+  return async <T>(fn: () => Promise<T>): Promise<T | undefined> => {
+    if (running >= width) {
+      if (queue.length >= waiting) return undefined;
+      // The one that finishes hands its place over.
+      await new Promise<void>((resolve) => queue.push(resolve));
+    } else {
+      running++;
+    }
+    try {
+      return await fn();
+    } finally {
+      const next = queue.shift();
+      if (next) next();
+      else running--;
+    }
+  };
+}
+
+/**
  * The ID of the API session this request was authenticated with: a state is
  * good only while that very session is. Null if it ended a moment ago.
  */
@@ -201,6 +332,13 @@ const SESSION_ENDED = { status: 401, body: { error: "not authenticated" } };
 export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void {
   const { pool, m365, inClinic, requireKind, checkout, audit } = ctx;
   const allowed = windowLimiter(m365?.callbackLimit ?? DEFAULT_CALLBACK_LIMIT);
+  // Where our own sign-in page lives: next to the callback, on the public address.
+  const publicRoutes = m365 ? m365.redirectUri.replace(/\/callback$/, "") : "";
+  // Over plain HTTP (local use only; server.ts refuses it elsewhere) a Secure cookie would never come back.
+  const secure = !m365?.redirectUri.startsWith("http://");
+  const BROWSER_COOKIE = secure ? "__Secure-cyreva-m365-sign-in" : "cyreva-m365-sign-in";
+  const cookie = (value: string, maxAge: number) =>
+    `${BROWSER_COOKIE}=${value}; Path=${ROUTES}; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
 
   // Start --------------------------------------------------------------------
 
@@ -258,33 +396,20 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
       }
       const session = await sessionOf(c, req);
       if (session === null) return SESSION_ENDED;
-      // The state ties Microsoft's redirect to this clinic, this caller and
-      // the consent that is waiting now (its tenant and its own state). The
-      // nonce comes back inside the signed ID token; only its hash is kept.
-      // The PKCE verifier has to be kept until the code is redeemed, and is
-      // erased the moment the state is used, expires or is cancelled.
-      const state = newToken("m365v_");
-      const nonce = randomBytes(24).toString("base64url");
-      const pkce = newPkce();
+      // What is made here is not a state and opens nothing at Microsoft: it
+      // is a one-time token for our own page, tied to this clinic, this
+      // caller, this session and the consent that is waiting now (its tenant
+      // and its own state). Only its hash is stored. The state, the nonce
+      // and the PKCE verifier are made when somebody presses "continue" on
+      // that page, in the browser that will sign in.
+      const start = newToken("m365s_");
       const expiresAt = (await c.query<{ at: Date }>("select now() + interval '15 minutes' as at")).rows[0]!.at;
       await c.query(
         `insert into integration_consent_states
-           (state_hash, clinic_id, kind, started_by_kind, started_by_id, expires_at, purpose, tenant_id, code_verifier, nonce_hash,
+           (state_hash, clinic_id, kind, started_by_kind, started_by_id, expires_at, purpose, tenant_id,
             started_with, consent_state_hash)
-         values ($1, $2, $3, $4, $5, $6, 'verify', $7, $8, $9, $10, $11)`,
-        [
-          hashToken(state),
-          clinic.id,
-          KIND,
-          p.kind,
-          p.id,
-          expiresAt,
-          tenantId,
-          pkce.verifier,
-          createHash("sha256").update(nonce).digest(),
-          session,
-          consent,
-        ],
+         values ($1, $2, $3, $4, $5, $6, 'verify', $7, $8, $9)`,
+        [hashToken(start), clinic.id, KIND, p.kind, p.id, expiresAt, tenantId, session, consent],
       );
       await audit(c, clinic.id, `${p.kind}:${p.id}`, "integration.verify_started", {
         kind: KIND,
@@ -294,28 +419,24 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
       return {
         status: 201,
         body: {
-          signInUrl: signInUrl({
-            clientId: m365.clientId,
-            tenantId,
-            redirectUri: m365.redirectUri,
-            state,
-            nonce,
-            codeChallenge: pkce.challenge,
-          }),
+          // An address of this API, never Microsoft's: the page there names
+          // the clinic and its provider before anybody is sent to sign in.
+          signInUrl: `${publicRoutes}/sign-in?t=${start}`,
           tenantId,
           expiresAt,
+          signInSeconds: SIGN_IN_SECONDS,
         },
       };
     });
     return reply.status(out.status).send(out.body);
   });
 
-  // Callback -----------------------------------------------------------------
-  // Microsoft redirects the administrator's browser here, after the consent
-  // and again after the sign-in. There is no bearer token: the state is the
-  // only thing that ties the request to a clinic, which is why nothing that
-  // arrives here connects a clinic by itself. The route never redirects
-  // anywhere.
+  // Browser routes -----------------------------------------------------------
+  // The sign-in page is opened by the administrator, and Microsoft redirects
+  // the administrator's browser to the callback, after the consent and again
+  // after the sign-in. There is no bearer token on any of them: a start
+  // token or a state is the only thing that ties the request to a clinic,
+  // which is why nothing that arrives here connects a clinic by itself.
 
   interface Started {
     clinic_id: string;
@@ -324,17 +445,20 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
   }
   interface StartedSignIn extends Started {
     tenant_id: string;
-    code_verifier: string;
-    nonce_hash: Buffer;
+    code_verifier: string | null;
+    nonce_hash: Buffer | null;
+    outcome: "ok" | "wrong_browser";
   }
 
-  /** Consumes a state. Runs as the application role with no clinic scope. */
-  async function consume<T extends Started>(sql: string, state: string): Promise<T | undefined> {
+  /** One statement as the application role with no clinic scope: this is how a route learns which clinic a state belongs to. */
+  async function unscoped<T extends pg.QueryResultRow>(sql: string, params: unknown[]): Promise<T | undefined> {
     const { client, done } = await checkout(pool);
     try {
       await client.query("begin");
       await client.query("set local role cyreva_app");
-      const r = await client.query<T>(sql, [hashToken(state)]);
+      await client.query("set local lock_timeout = '5s'");
+      await client.query("set local statement_timeout = '15s'");
+      const r = await client.query<T>(sql, params);
       await client.query("commit");
       return r.rows[0];
     } catch (err) {
@@ -344,6 +468,37 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
       done();
     }
   }
+  /** Consumes a state. */
+  const consume = <T extends Started>(sql: string, state: string, ...more: unknown[]) =>
+    unscoped<T>(sql, [hashToken(state), ...more]);
+
+  // Requests beyond the rate limit, and answers that arrive by a way the API
+  // does not accept, each cost one short statement. Two connections at most
+  // are used for them, so a flood cannot take the pool from the rest of the API.
+  const overLimit = gate(2, 5000);
+
+  /**
+   * The rate limit. Within it, a request goes ahead. Beyond it, the request
+   * is turned away with 429 unless the state or start token it carries is a
+   * live one: somebody else's made-up states, however many, do not keep a
+   * real answer from arriving and being used up.
+   */
+  async function admitted(req: FastifyRequest, token: string): Promise<boolean> {
+    if (allowed(req.ip, Date.now())) return true;
+    try {
+      const live = await overLimit(() =>
+        unscoped<{ live: boolean }>("select integration_state_live($1) as live", [hashToken(token)]),
+      );
+      return live?.live === true;
+    } catch (err) {
+      req.log.warn({ code: (err as { code?: string }).code }, "could not look a state up for a request beyond the rate limit");
+      return false;
+    }
+  }
+  const busy = (reply: FastifyReply) => {
+    void reply.header("retry-after", "60");
+    return sendPage(reply, 429, PAGE_BUSY);
+  };
 
   async function inStateClinic<T>(clinicId: string, fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
     const { client, done } = await checkout(pool);
@@ -420,13 +575,22 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
    * Step two. If a Global Administrator of the claimed tenant signed in, and
    * the app can read that tenant, a confirmation is left waiting and its code
    * is shown to that administrator. Nothing is connected here.
+   *
+   * The state is spent by being presented, whatever comes with it. The code
+   * is looked at only when the request also carries the cookie that was set
+   * in the browser that pressed "continue" on our page: an address that was
+   * copied out of one browser is worth nothing in another.
    */
   async function signInCallback(req: FastifyRequest, reply: FastifyReply, cfg: M365Options, state: string) {
     const query = (req.query ?? {}) as Record<string, unknown>;
+    const browser = cookieValue(req, BROWSER_COOKIE);
+    // The cookie has done its work, or was never this sign-in's.
+    void reply.header("set-cookie", cookie("", 0));
     const started = await consume<StartedSignIn>(
-      `select clinic_id, started_by_kind, started_by_id, tenant_id, code_verifier, nonce_hash
-       from integration_verify_consume($1)`,
+      `select clinic_id, started_by_kind, started_by_id, tenant_id, code_verifier, nonce_hash, outcome
+       from integration_verify_consume($1, $2)`,
       state,
+      browser === undefined ? null : hashToken(browser),
     );
     if (!started) return sendPage(reply, 400, PAGE_FAILED);
     const actor = `${started.started_by_kind}:${started.started_by_id}`;
@@ -437,6 +601,9 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
       );
       return sendPage(reply, status, PAGE_FAILED);
     };
+    if (started.outcome !== "ok" || started.code_verifier === null || started.nonce_hash === null) {
+      return refuse(400, { reason: "not_the_browser_that_started" });
+    }
 
     const error = single(query, "error");
     if (error !== undefined || "error" in query) {
@@ -512,8 +679,11 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
   // Step three: the clinic's manager confirms ----------------------------------
   // The code was shown to the administrator who signed in, next to the name
   // of this clinic. Only a manager of the clinic can submit it, with their
-  // own API session; a technician or the AI operator cannot. Every
-  // submission counts as an attempt, whatever its shape.
+  // own API session; a technician or the AI operator cannot. A body that is
+  // not exactly {"code": <a string of 1 to 64 characters>} is refused with
+  // 400 and counts as nothing. Every string of that length submitted by the
+  // clinic's manager while a confirmation is waiting counts as an attempt,
+  // also one that is only spaces and hyphens.
 
   app.post(
     "/v1/clinics/:clinicId/integrations/microsoft365/confirm",
@@ -580,30 +750,175 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
         if (reason === "tenant_reserved") {
           return { status: 409, body: { error: "this Microsoft 365 organisation is linked to another clinic" } };
         }
+        if (reason === "starter_session_ended") {
+          return {
+            status: 409,
+            body: {
+              error:
+                "the session this sign-in was started in has ended, and the confirmation with it; start the sign-in again",
+            },
+          };
+        }
         return { status: 409, body: { error: "no Microsoft 365 sign-in is waiting to be confirmed for this clinic" } };
       });
       return reply.status(out.status).send(out.body);
     },
   );
 
-  app.get(
-    "/v1/integrations/microsoft365/callback",
-    // No HEAD twin: a link checker's HEAD request must not spend the state.
-    { config: { public: true }, exposeHeadRoute: false },
-    async (req, reply) => {
-      // The shape of the state is checked first: it costs nothing, and a
-      // request that cannot be a callback of ours uses up nobody's allowance.
-      const state = single((req.query ?? {}) as Record<string, unknown>, "state");
-      const shape = state === undefined ? null : STATE.exec(state);
-      if (state === undefined || shape === null) return sendPage(reply, 400, PAGE_FAILED);
-      if (!allowed(req.ip, Date.now())) {
-        void reply.header("retry-after", "60");
-        return sendPage(reply, 429, PAGE_BUSY);
-      }
+  /** The tenant's sign-in address for a start token, once, with the cookie that binds the answer to this browser. */
+  async function beginSignIn(req: FastifyRequest, reply: FastifyReply, cfg: M365Options, start: string) {
+    // The state ties Microsoft's redirect to this clinic and this sign-in.
+    // The nonce comes back inside the signed ID token; only its hash is
+    // kept. The PKCE verifier has to be kept until the code is redeemed, and
+    // is erased the moment the state is used, expires or is cancelled. The
+    // cookie's value is random and says nothing; only its hash is kept.
+    const state = newToken("m365v_");
+    const nonce = randomBytes(24).toString("base64url");
+    const pkce = newPkce();
+    const browser = randomBytes(32).toString("base64url");
+    const begun = await unscoped<Started & { tenant_id: string; expires_at: Date }>(
+      `select clinic_id, started_by_kind, started_by_id, tenant_id, expires_at
+       from integration_sign_in_begin($1, $2, $3, $4, $5)`,
+      [hashToken(start), hashToken(state), createHash("sha256").update(nonce).digest(), pkce.verifier, hashToken(browser)],
+    );
+    if (!begun) return sendPage(reply, 400, PAGE_FAILED);
+    await inStateClinic(begun.clinic_id, (c) =>
+      audit(c, begun.clinic_id, `${begun.started_by_kind}:${begun.started_by_id}`, "integration.sign_in_begun", {
+        kind: KIND,
+        tenant_id: begun.tenant_id,
+        expires_at: begun.expires_at,
+      }),
+    );
+    const location = signInUrl({
+      clientId: cfg.clientId,
+      tenantId: begun.tenant_id,
+      redirectUri: cfg.redirectUri,
+      state,
+      nonce,
+      codeChallenge: pkce.challenge,
+    });
+    return reply
+      .status(303)
+      .header("location", location)
+      .header("set-cookie", cookie(browser, SIGN_IN_SECONDS))
+      .header("cache-control", "no-store")
+      .header("referrer-policy", "no-referrer")
+      .header("x-content-type-options", "nosniff")
+      .send();
+  }
+
+  /**
+   * An answer that did not come as a GET with a query string. It is not
+   * looked at: the state is spent, the refusal audited, and nothing is shown
+   * but the failure page.
+   */
+  // A request that carries the state more than once is never an answer we
+  // act on, but each state it names is still spent: otherwise repeating the
+  // parameter would keep an answer address usable for a later replay.
+  async function spend(req: FastifyRequest, via: "form_post" | "fragment" | "repeated"): Promise<void> {
+    const body = typeof req.body === "string" ? req.body : "";
+    await spendStates(req, new URLSearchParams(body).getAll("state"), via);
+  }
+  async function spendStates(req: FastifyRequest, given: unknown[], via: "form_post" | "fragment" | "repeated"): Promise<void> {
+    const states = [...new Set(given.filter((v): v is string => typeof v === "string" && STATE.test(v)))].slice(0, 4);
+    for (const state of states) await spendOne(req, state, via);
+  }
+  async function spendOne(req: FastifyRequest, state: string, via: "form_post" | "fragment" | "repeated"): Promise<void> {
+    // Within the limit or beyond it, the state is spent; beyond it, in the narrow lane.
+    const run = () =>
+      unscoped<Started & { purpose: string; tenant_id: string | null }>(
+        "select clinic_id, started_by_kind, started_by_id, purpose, tenant_id from integration_state_spend($1)",
+        [hashToken(state)],
+      );
+    const spent = allowed(req.ip, Date.now()) ? await run() : await overLimit(run);
+    if (!spent) return;
+    await inStateClinic(spent.clinic_id, (c) =>
+      audit(
+        c,
+        spent.clinic_id,
+        `${spent.started_by_kind}:${spent.started_by_id}`,
+        spent.purpose === "verify" ? "integration.verify_refused" : "integration.connect_refused",
+        {
+          kind: KIND,
+          ...(spent.tenant_id === null ? {} : { tenant_id: spent.tenant_id }),
+          reason: "answer_not_in_query",
+          via,
+        },
+      ),
+    );
+  }
+
+  // These routes live in a scope of their own so that the form parser below
+  // exists for them and for no other route of the API.
+  void app.register(async (scope) => {
+    // A form body is kept as text and read by the handler; it is at most the
+    // API's body limit, and is never logged.
+    scope.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_req, body, done) => {
+      done(null, body);
+    });
+
+    // Step two starts here. GET shows whom the link is for and changes
+    // nothing, so a link preview or a mail scanner does not use the link up.
+    // POST (the page's own button) exchanges the start token for a state,
+    // sets the cookie and sends the browser to Microsoft.
+    const signInPage = async (req: FastifyRequest, reply: FastifyReply) => {
+      const start = single((req.query ?? {}) as Record<string, unknown>, "t");
+      if (start === undefined || !START.test(start)) return sendPage(reply, 400, PAGE_FAILED);
+      if (!(await admitted(req, start))) return busy(reply);
       if (!m365) return sendPage(reply, 503, PAGE_FAILED);
-      return shape[1] === "v" ? signInCallback(req, reply, m365, state) : consentCallback(req, reply, state);
-    },
-  );
+      // A form on another site may not press the button for the administrator:
+      // such a POST is answered like a GET, with the page and its names.
+      const site = req.headers["sec-fetch-site"];
+      if (req.method === "POST" && (site === undefined || site === "same-origin")) {
+        return beginSignIn(req, reply, m365, start);
+      }
+      const forWhom = await unscoped<{ clinic_name: string; provider_name: string }>(
+        "select clinic_name, provider_name from integration_sign_in_start($1)",
+        [hashToken(start)],
+      );
+      if (!forWhom) return sendPage(reply, 400, PAGE_FAILED);
+      return sendPage(reply, 200, startPage(forWhom.clinic_name, forWhom.provider_name), CSP_START);
+    };
+    // No HEAD twin on any of these: a link checker's HEAD request gets 404.
+    scope.get(`${ROUTES}/sign-in`, { config: { public: true }, exposeHeadRoute: false }, signInPage);
+    scope.post(`${ROUTES}/sign-in`, { config: { public: true } }, signInPage);
+
+    scope.get(
+      `${ROUTES}/callback`,
+      // No HEAD twin: a link checker's HEAD request must not spend the state.
+      { config: { public: true }, exposeHeadRoute: false },
+      async (req, reply) => {
+        const query = (req.query ?? {}) as Record<string, unknown>;
+        // No state in the query at all: not an answer the server can see.
+        // The page's script deals with one that is in the fragment.
+        if (!("state" in query)) return sendPage(reply, 400, PAGE_FRAGMENT, CSP_FRAGMENT);
+        // The shape of the state is checked next: it costs nothing, and a
+        // request that cannot be a callback of ours uses up nobody's allowance.
+        if (Array.isArray(query.state)) {
+          await spendStates(req, query.state, "repeated");
+          return sendPage(reply, 400, PAGE_FAILED);
+        }
+        const state = single(query, "state");
+        const shape = state === undefined ? null : STATE.exec(state);
+        if (state === undefined || shape === null) return sendPage(reply, 400, PAGE_FAILED);
+        if (!(await admitted(req, state))) return busy(reply);
+        if (!m365) return sendPage(reply, 503, PAGE_FAILED);
+        return shape[1] === "v" ? signInCallback(req, reply, m365, state) : consentCallback(req, reply, state);
+      },
+    );
+
+    // response_mode=form_post: Microsoft's answer arrives as a form. It is
+    // never used. Its state is spent and the failure page is all there is.
+    scope.post(`${ROUTES}/callback`, { config: { public: true } }, async (req, reply) => {
+      await spend(req, "form_post");
+      return sendPage(reply, 400, PAGE_FAILED);
+    });
+    // response_mode=fragment: the failure page's script hands the state in. The answer says nothing.
+    scope.post(`${ROUTES}/callback/spend`, { config: { public: true } }, async (req, reply) => {
+      await spend(req, "fragment");
+      return reply.status(204).header("cache-control", "no-store").send();
+    });
+  });
 
   // Status, disconnect and lists ----------------------------------------------
 

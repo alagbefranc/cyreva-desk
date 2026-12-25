@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -839,7 +839,7 @@ describe("identities stored on tickets, messages and links", () => {
 });
 
 describe("privileges", () => {
-  it("the gateway role may call exactly its four functions and has no table access", async () => {
+  it("the gateway role may call exactly its five functions and has no table access", async () => {
     const r = await db.query<{ name: string; definer: boolean; app: boolean; pub: boolean }>(
       `select p.proname as name, p.prosecdef as definer,
               has_function_privilege('cyreva_app', p.oid, 'execute') as app,
@@ -849,7 +849,13 @@ describe("privileges", () => {
          and has_function_privilege('cyreva_gateway', p.oid, 'execute')
        order by 1`,
     );
-    expect(r.rows.map((x) => x.name)).toEqual(["gateway_checkin", "gateway_device", "gateway_enrol", "gateway_open_ticket"]);
+    expect(r.rows.map((x) => x.name)).toEqual([
+      "gateway_checkin",
+      "gateway_device",
+      "gateway_enrol",
+      "gateway_enrol_clinic",
+      "gateway_open_ticket",
+    ]);
     for (const f of r.rows) expect(f, f.name).toMatchObject({ definer: true, app: false, pub: false });
     for (const sql of [
       "select * from tickets",
@@ -861,6 +867,86 @@ describe("privileges", () => {
     ]) {
       await db.query("begin; set local role cyreva_gateway");
       await expect(db.query(sql), sql).rejects.toThrow(/permission denied/);
+      await db.query("rollback");
+    }
+  });
+
+  it("gateway_enrol_clinic names the clinic where gateway_enrol would enrol or repeat, null where it would refuse, and writes nothing", async () => {
+    const hash = (token: string) => createHash("sha256").update(token).digest();
+    const key = () => createHash("sha256").update(randomUUID()).digest();
+    const asGateway = async <T extends pg.QueryResultRow>(sql: string, params: unknown[]) => {
+      await db.query("begin");
+      try {
+        await db.query("set local role cyreva_gateway");
+        const r = await db.query<T>(sql, params);
+        await db.query("commit");
+        return r.rows[0]!;
+      } catch (err) {
+        await db.query("rollback");
+        throw err;
+      }
+    };
+    const lookUp = async (token: string, k: Buffer) =>
+      (await asGateway<{ c: string | null }>("select gateway_enrol_clinic($1, $2)::text as c", [hash(token), k])).c;
+    const enrol = async (token: string, k: Buffer) =>
+      (await asGateway<{ d: string | null }>("select gateway_enrol($1, 'pc-look', 'windows', $2)::text as d", [hash(token), k])).d;
+    const issue = (token: string, ttl: string) =>
+      db.query(
+        "insert into enrolment_tokens (token_hash, clinic_id, expires_at, created_by) values ($1, $2, now() + $3::interval, 'test')",
+        [hash(token), ids.a, ttl],
+      );
+    await issue("enr_look_fresh", "1 hour");
+    await issue("enr_look_used", "1 hour");
+    await issue("enr_look_expired", "-1 minute");
+    await issue("enr_look_used_expired", "1 hour");
+    const owner = key();
+    const late = key();
+    expect(await enrol("enr_look_used", owner)).not.toBeNull();
+    expect(await enrol("enr_look_used_expired", late)).not.toBeNull();
+    await db.query("update enrolment_tokens set expires_at = now() - interval '1 minute' where token_hash = $1", [hash("enr_look_used_expired")]);
+    const before = await one<{ audit: number; tokens: string }>(
+      `select (select count(*)::int from audit_log) as audit,
+              (select md5(string_agg(t::text, '|' order by t.token_hash)) from enrolment_tokens t) as tokens`,
+    );
+    const cases: [string, string, Buffer, boolean][] = [
+      ["an unused token", "enr_look_fresh", key(), true],
+      ["a used token with the key that used it", "enr_look_used", owner, true],
+      ["a used token with another key", "enr_look_used", key(), false],
+      ["an expired token", "enr_look_expired", key(), false],
+      ["a used token that has expired, with its own key", "enr_look_used_expired", late, false],
+      ["an unknown token", "enr_look_nobody", key(), false],
+    ];
+    for (const [name, token, k, ok] of cases) {
+      expect(await lookUp(token, k), name).toBe(ok ? ids.a : null);
+    }
+    // The look-ups wrote nothing, not even an audit entry.
+    expect(
+      await one(
+        `select (select count(*)::int from audit_log) as audit,
+                (select md5(string_agg(t::text, '|' order by t.token_hash)) from enrolment_tokens t) as tokens`,
+      ),
+    ).toEqual(before);
+    // gateway_enrol agrees on each. (Afterwards: it uses the fresh token up.)
+    for (const [name, token, k, ok] of cases) {
+      expect((await enrol(token, k)) !== null, name).toBe(ok);
+    }
+    // While the clinic's audit lock is held elsewhere the look-up still answers: it takes no lock.
+    await issue("enr_look_locked", "1 hour");
+    const here = new URL(ADMIN_URL!);
+    here.pathname = `/${dbName}`;
+    const holder = new pg.Client({ connectionString: here.toString() });
+    await holder.connect();
+    try {
+      await holder.query("select pg_advisory_lock(hashtextextended($1, 0))", [ids.a]);
+      await db.query("set lock_timeout = '500ms'");
+      expect(await lookUp("enr_look_locked", key())).toBe(ids.a);
+    } finally {
+      await db.query("reset lock_timeout");
+      await holder.end();
+    }
+    for (const role of ["cyreva_app", "cyreva_connector"]) {
+      await db.query(`begin; set local role ${role}`);
+      await expect(db.query("select gateway_enrol_clinic($1, $2)", [hash("enr_look_fresh"), owner])).rejects.toThrow(/permission denied/);
       await db.query("rollback");
     }
   });

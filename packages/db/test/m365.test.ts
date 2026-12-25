@@ -184,19 +184,85 @@ const waitingConsent = async (clinic: string) =>
     )
   ).rows[0]?.h ?? randomBytes(32);
 const sha = (text: string) => createHash("sha256").update(text).digest();
-/** A state the callback has just consumed, written as the table's owner. Returns its hash. */
+/**
+ * Somebody who can start a connection for the clinic and whose API session is
+ * live: a manager of the clinic with a token. One is made if the clinic has none.
+ */
+async function liveStarter(clinic: string): Promise<{ id: string; session: string }> {
+  const found = await db.query<{ id: string; session: string }>(
+    `select u.id, t.id as session from users u join api_tokens t on t.user_id = u.id and t.clinic_id = u.clinic_id
+     where u.clinic_id = $1 and u.role = 'manager' and u.status = 'active' and t.principal_kind = 'manager'
+       and t.revoked_at is null and (t.expires_at is null or t.expires_at > now())
+     order by t.created_at, t.id limit 1`,
+    [clinic],
+  );
+  if (found.rows[0]) return found.rows[0];
+  const user = await newUser(clinic, `starter-${randomUUID()}@starter.test`, "manager");
+  await issueApiToken(db, { kind: "manager", userId: user, clinicId: clinic });
+  return liveStarter(clinic);
+}
+/**
+ * A state the callback has just consumed, written as the table's owner.
+ * Returns its hash. A sign-in state is one that was begun: it has a nonce
+ * hash and the hash of a browser cookie.
+ */
 async function usedState(clinic: string, purpose: "consent" | "verify" = "consent", tenantId: string | null = null) {
   const hash = randomBytes(32);
+  const starter = await liveStarter(clinic);
+  const verify = purpose === "verify";
   await db.query(
     `insert into integration_consent_states
        (state_hash, clinic_id, kind, started_by_kind, started_by_id, started_with, expires_at, used_at,
-        purpose, tenant_id, consent_state_hash, nonce_hash)
-     values ($1, $2, 'microsoft365', 'manager', 'test', gen_random_uuid(), now() + interval '10 minutes', now(),
-             $3, $4, $5, $6)`,
-    [hash, clinic, purpose, tenantId, purpose === "verify" ? await waitingConsent(clinic) : null, purpose === "verify" ? randomBytes(32) : null],
+        purpose, tenant_id, consent_state_hash, nonce_hash, browser_hash, begun_at)
+     values ($1, $2, 'microsoft365', 'manager', $7, $8, now() + interval '5 minutes', now(),
+             $3, $4, $5, $6, $9, case when $3 = 'verify' then now() end)`,
+    [hash, clinic, purpose, tenantId, verify ? await waitingConsent(clinic) : null, verify ? randomBytes(32) : null,
+     starter.id, starter.session, verify ? randomBytes(32) : null],
   );
   return hash;
 }
+/** The browser cookie hash each begun sign-in state of these tests was bound to, by the state's raw value. */
+const browserOf = new Map<string, Buffer>();
+/**
+ * A sign-in state the way the API makes one: the row is inserted for a start
+ * token (no nonce, no verifier), and "continue" on our page exchanges that
+ * token for the state, with a nonce hash, a PKCE verifier and the hash of the
+ * cookie set in that browser.
+ */
+async function signInState(
+  clinic: string,
+  by: string,
+  tenantId: string,
+  over: { kind?: string; session?: string; begin?: boolean } = {},
+) {
+  const start = randomBytes(24).toString("base64url");
+  const raw = randomBytes(24).toString("base64url");
+  const verifier = randomBytes(32).toString("base64url");
+  const nonceHash = randomBytes(32);
+  const browser = randomBytes(32);
+  await app(
+    clinic,
+    `insert into integration_consent_states
+       (state_hash, clinic_id, kind, started_by_kind, started_by_id, expires_at, purpose, tenant_id, started_with, consent_state_hash)
+     values ($1, $2, 'microsoft365', $3, $4, now() + interval '10 minutes', 'verify', $5, $6, $7)`,
+    [hashToken(start), clinic, over.kind ?? "manager", by, tenantId, over.session ?? (await sessionOf(by)), await waitingConsent(clinic)],
+  );
+  const begun =
+    over.begin === false
+      ? []
+      : await as("cyreva_app", "select * from integration_sign_in_begin($1, $2, $3, $4, $5)", [
+          hashToken(start),
+          hashToken(raw),
+          nonceHash,
+          verifier,
+          browser,
+        ]);
+  browserOf.set(raw, browser);
+  return { start, raw, verifier, nonceHash, browser, begun };
+}
+/** The sign-in callback presents a state, by default from the browser that began it. */
+const verifyConsume = (raw: string, browser: Buffer | null | undefined = browserOf.get(raw)) =>
+  as("cyreva_app", "select * from integration_verify_consume($1, $2)", [hashToken(raw), browser ?? null]);
 
 const command = (cmd: string) =>
   one<{
@@ -1442,21 +1508,8 @@ describe("a consent that has not been verified", () => {
 });
 
 describe("sign-in states", () => {
-  async function verifyState(clinic: string, by: string, tenantId: string, kind = "manager") {
-    const raw = randomBytes(24).toString("base64url");
-    const verifier = randomBytes(32).toString("base64url");
-    const nonceHash = randomBytes(32);
-    await app(
-      clinic,
-      `insert into integration_consent_states
-         (state_hash, clinic_id, kind, started_by_kind, started_by_id, expires_at, purpose, tenant_id, code_verifier, nonce_hash,
-          started_with, consent_state_hash)
-       values ($1, $2, 'microsoft365', $3, $4, now() + interval '10 minutes', 'verify', $5, $6, $7, $8, $9)`,
-      [hashToken(raw), clinic, kind, by, tenantId, verifier, nonceHash, await sessionOf(by), await waitingConsent(clinic)],
-    );
-    return { raw, verifier, nonceHash };
-  }
-  const consume = (raw: string) => as("cyreva_app", "select * from integration_verify_consume($1)", [hashToken(raw)]);
+  const verifyState = (clinic: string, by: string, tenantId: string, kind = "manager") => signInState(clinic, by, tenantId, { kind });
+  const consume = (raw: string) => verifyConsume(raw);
   const consumeConsent = (raw: string) => as("cyreva_app", "select * from integration_consent_consume($1)", [hashToken(raw)]);
 
   it("hands back the tenant, the verifier and the nonce hash once, and erases the verifier", async () => {
@@ -1473,6 +1526,7 @@ describe("sign-in states", () => {
         tenant_id: t,
         code_verifier: s.verifier,
         nonce_hash: s.nonceHash,
+        outcome: "ok",
       },
     ]);
     expect(await consume(s.raw)).toEqual([]);
@@ -1512,7 +1566,7 @@ describe("sign-in states", () => {
     expect(await consume(s.raw)).toEqual([]);
   });
 
-  it("must name a tenant and a nonce; a consent state must not", async () => {
+  it("must name a tenant and the consent it follows; a consent state must not; the application role cannot write a verifier, a nonce or a browser hash", async () => {
     const { clinic, manager } = await clinicWithManager();
     const insert = (cols: string, vals: string, params: unknown[]) =>
       app(
@@ -1524,9 +1578,38 @@ describe("sign-in states", () => {
     await expect(insert("purpose", "'verify'", [])).rejects.toThrow(/integration_consent_states_purpose/);
     await expect(insert("purpose, tenant_id", "'verify', $4", [randomUUID()])).rejects.toThrow(/integration_consent_states_purpose/);
     await expect(insert("purpose, tenant_id", "'consent', $4", [randomUUID()])).rejects.toThrow(/integration_consent_states_purpose/);
-    await expect(insert("purpose, code_verifier", "'consent', $4", [randomBytes(32).toString("base64url")])).rejects.toThrow(
-      /integration_consent_states_purpose/,
-    );
+    // What a begun sign-in carries is written by integration_sign_in_begin alone.
+    for (const [col, value] of [
+      ["code_verifier", randomBytes(32).toString("base64url")],
+      ["nonce_hash", randomBytes(32)],
+      ["browser_hash", randomBytes(32)],
+      ["begun_at", new Date()],
+    ] as const) {
+      await expect(insert(`purpose, ${col}`, "'consent', $4", [value]), col).rejects.toThrow(/permission denied/);
+      await expect(
+        db.query(
+          `insert into integration_consent_states (state_hash, clinic_id, kind, started_by_kind, started_by_id, started_with, expires_at, ${col})
+           values ($1, $2, 'microsoft365', 'manager', $3, gen_random_uuid(), now() + interval '5 minutes', $4)`,
+          [randomBytes(32), clinic, manager, value],
+        ),
+        col,
+      ).rejects.toThrow(/integration_consent_states_(purpose|begun_short_lived)/);
+    }
+    // A sign-in row is either not begun and carries none of the three, or begun and carries the nonce and browser hashes.
+    const verifyRow = (cols: string, vals: string, params: unknown[]) =>
+      db.query(
+        `insert into integration_consent_states
+           (state_hash, clinic_id, kind, started_by_kind, started_by_id, started_with, expires_at, purpose, tenant_id, consent_state_hash${cols})
+         values ($1, $2, 'microsoft365', 'manager', $3, gen_random_uuid(), now() + interval '5 minutes', 'verify', gen_random_uuid(), sha256('c')${vals})`,
+        [randomBytes(32), clinic, manager, ...params],
+      );
+    await verifyRow("", "", []);
+    await verifyRow(", begun_at, nonce_hash, browser_hash", ", now(), sha256('n'), sha256('b')", []);
+    await expect(verifyRow(", nonce_hash", ", sha256('n')", [])).rejects.toThrow(/integration_consent_states_purpose/);
+    await expect(verifyRow(", browser_hash", ", sha256('b')", [])).rejects.toThrow(/integration_consent_states_purpose/);
+    await expect(verifyRow(", code_verifier", ", $4", [randomBytes(32).toString("base64url")])).rejects.toThrow(/integration_consent_states_purpose/);
+    await expect(verifyRow(", begun_at", ", now()", [])).rejects.toThrow(/integration_consent_states_purpose/);
+    await expect(verifyRow(", begun_at, nonce_hash", ", now(), sha256('n')", [])).rejects.toThrow(/integration_consent_states_purpose/);
   });
 
   it("the verifier of a state that expired unused is erased", async () => {
@@ -1535,7 +1618,9 @@ describe("sign-in states", () => {
     await consentReceived(clinic, t);
     const s = await verifyState(clinic, manager, t);
     await db.query(
-      "update integration_consent_states set created_at = now() - interval '16 minutes', expires_at = now() - interval '1 minute' where state_hash = $1",
+      `update integration_consent_states
+       set created_at = now() - interval '16 minutes', begun_at = now() - interval '6 minutes', expires_at = now() - interval '1 minute'
+       where state_hash = $1`,
       [hashToken(s.raw)],
     );
     expect(await consume(randomBytes(8).toString("hex"))).toEqual([]);
@@ -1589,20 +1674,12 @@ describe("a state needs a starter who can still act", () => {
     const before = await consentState(clinic, "manager", manager);
     const untouched = await consentState(other.clinic, "manager", other.manager);
     await consentReceived(clinic, t);
-    const signIn = randomBytes(24).toString("base64url");
-    await app(
-      clinic,
-      `insert into integration_consent_states
-         (state_hash, clinic_id, kind, started_by_kind, started_by_id, expires_at, purpose, tenant_id, code_verifier, nonce_hash,
-          started_with, consent_state_hash)
-       values ($1, $2, 'microsoft365', 'manager', $3, now() + interval '10 minutes', 'verify', $4, $5, $6, $7, $8)`,
-      [hashToken(signIn), clinic, manager, t, randomBytes(32).toString("base64url"), randomBytes(32), await sessionOf(manager), await waitingConsent(clinic)],
-    );
+    const signIn = (await signInState(clinic, manager, t)).raw;
 
     expect(await disconnect(clinic)).toEqual({ tenant_id: null, accounts_removed: 0, devices_removed: 0 });
     expect(await link(clinic)).toEqual({ status: "disconnected", tenant_id: null, unverified_tenant_id: null, verified: false });
     expect(await consume(before)).toEqual([]);
-    expect(await as("cyreva_app", "select * from integration_verify_consume($1)", [hashToken(signIn)])).toEqual([]);
+    expect(await verifyConsume(signIn)).toEqual([]);
     const open = await db.query(
       "select 1 from integration_consent_states where clinic_id = $1 and (used_at is null or code_verifier is not null)",
       [clinic],
@@ -2122,18 +2199,10 @@ describe("an administrator's sign-in connects nothing until the clinic's manager
     const t = randomUUID();
     await consentReceived(clinic, t);
     // A sign-in started for this consent ...
-    const raw = randomBytes(24).toString("base64url");
-    await app(
-      clinic,
-      `insert into integration_consent_states
-         (state_hash, clinic_id, kind, started_by_kind, started_by_id, expires_at, purpose, tenant_id, code_verifier, nonce_hash,
-          started_with, consent_state_hash)
-       values ($1, $2, 'microsoft365', 'manager', $3, now() + interval '10 minutes', 'verify', $4, $5, $6, $7, $8)`,
-      [hashToken(raw), clinic, manager, t, randomBytes(32).toString("base64url"), randomBytes(32), await sessionOf(manager), await waitingConsent(clinic)],
-    );
+    const raw = (await signInState(clinic, manager, t)).raw;
     // ... is refused once another consent callback has been recorded, although it names the same tenant.
     await consentReceived(clinic, t);
-    expect(await as("cyreva_app", "select * from integration_verify_consume($1)", [hashToken(raw)])).toEqual([]);
+    expect(await verifyConsume(raw)).toEqual([]);
 
     // A confirmation that was waiting is discarded by a newer consent, and by a disconnect.
     await signInVerified(clinic, t, "ABCD2345");
@@ -2239,20 +2308,12 @@ describe("a state is good only while the API session that started it is", () => 
     const consume = (raw: string) => as("cyreva_app", "select * from integration_consent_consume($1)", [hashToken(raw)]);
     const withFirst = await state(first);
     const withSecond = await state(second);
-    const signIn = randomBytes(24).toString("base64url");
     const t = randomUUID();
     await consentReceived(clinic, t);
-    await app(
-      clinic,
-      `insert into integration_consent_states
-         (state_hash, clinic_id, kind, started_by_kind, started_by_id, expires_at, purpose, tenant_id, code_verifier, nonce_hash,
-          started_with, consent_state_hash)
-       values ($1, $2, 'microsoft365', 'manager', $3, now() + interval '10 minutes', 'verify', $4, $5, $6, $7, $8)`,
-      [hashToken(signIn), clinic, manager, t, randomBytes(32).toString("base64url"), randomBytes(32), first, await waitingConsent(clinic)],
-    );
+    const signIn = (await signInState(clinic, manager, t, { session: first })).raw;
     await db.query("update api_tokens set revoked_at = now() where id = $1", [first]);
     expect(await consume(withFirst)).toEqual([]);
-    expect(await as("cyreva_app", "select * from integration_verify_consume($1)", [hashToken(signIn)])).toEqual([]);
+    expect(await verifyConsume(signIn)).toEqual([]);
     expect((await consume(withSecond)).length).toBe(1);
     // A session of somebody else, or one that does not exist, starts nothing either.
     const other = await clinicWithManager();
@@ -2449,6 +2510,364 @@ async function scratchDatabase(suffix: string, options = "") {
   };
 }
 
+describe("a sign-in is begun on our own page, in one browser", () => {
+  const row = (hash: Buffer) =>
+    one<{ used: boolean; begun: boolean; verifier: string | null; nonce: Buffer | null; browser: Buffer | null; life: number }>(
+      `select used_at is not null as used, begun_at is not null as begun, code_verifier as verifier, nonce_hash as nonce,
+              browser_hash as browser, extract(epoch from expires_at - coalesce(begun_at, created_at))::float8 as life
+       from integration_consent_states where state_hash = $1`,
+      [hash],
+    ) as Promise<{ used: boolean; begun: boolean; verifier: string | null; nonce: Buffer | null; browser: Buffer | null; life: number } | undefined>;
+  const startInfo = (start: string) => as("cyreva_app", "select * from integration_sign_in_start($1)", [hashToken(start)]);
+  const begin = (start: string, raw: string, browser = randomBytes(32)) =>
+    as("cyreva_app", "select * from integration_sign_in_begin($1, $2, $3, $4, $5)", [
+      hashToken(start),
+      hashToken(raw),
+      randomBytes(32),
+      randomBytes(32).toString("base64url"),
+      browser,
+    ]);
+  const live = async (raw: string) =>
+    (await as<{ l: boolean }>("cyreva_app", "select integration_state_live($1) as l", [hashToken(raw)]))[0]!.l;
+  const spend = (raw: string) => as("cyreva_app", "select * from integration_state_spend($1)", [hashToken(raw)]);
+
+  it("the start token names the clinic and provider and opens nothing; 'continue' exchanges it once for a state that lives five minutes", async () => {
+    const { clinic, manager } = await clinicWithManager();
+    const t = randomUUID();
+    await consentReceived(clinic, t);
+    const s = await signInState(clinic, manager, t, { begin: false });
+    expect(await row(hashToken(s.start))).toMatchObject({ used: false, begun: false, verifier: null, nonce: null, browser: null });
+    const names = await one<{ c: string; p: string }>(
+      "select cl.name as c, p.name as p from clinics cl join providers p on p.id = cl.provider_id where cl.id = $1",
+      [clinic],
+    );
+    // Reading the names spends nothing, however often.
+    for (let i = 0; i < 3; i++) expect(await startInfo(s.start)).toEqual([{ clinic_name: names.c, provider_name: names.p }]);
+    expect(await live(s.start)).toBe(true);
+    // A start token is not a state: the callback's functions do not know it.
+    expect(await verifyConsume(s.start, s.browser)).toEqual([]);
+    expect(await spend(s.start)).toEqual([]);
+    expect(await row(hashToken(s.start))).toMatchObject({ used: false, begun: false });
+
+    const raw = randomBytes(24).toString("base64url");
+    const begun = await begin(s.start, raw, s.browser);
+    expect(begun).toMatchObject([{ clinic_id: clinic, kind: "microsoft365", started_by_kind: "manager", started_by_id: manager, tenant_id: t }]);
+    // The start token is gone; the row now answers to the state.
+    expect(await row(hashToken(s.start))).toBeUndefined();
+    expect(await startInfo(s.start)).toEqual([]);
+    expect(await live(s.start)).toBe(false);
+    expect(await begin(s.start, randomBytes(24).toString("base64url"))).toEqual([]);
+    const now = (await row(hashToken(raw)))!;
+    expect(now).toMatchObject({ used: false, begun: true });
+    expect(now.browser!.equals(s.browser)).toBe(true);
+    expect(now.life).toBeCloseTo(300, 3);
+    // A begun state cannot be begun again as if it were a start token.
+    expect(await begin(raw, randomBytes(24).toString("base64url"))).toEqual([]);
+    expect(await live(raw)).toBe(true);
+    expect((await verifyConsume(raw, s.browser))[0]).toMatchObject({ outcome: "ok", tenant_id: t });
+    expect(await live(raw)).toBe(false);
+  });
+
+  it("the table refuses a begun sign-in that lives longer than five minutes, and a start later than fifteen minutes after the link was made", async () => {
+    const { clinic, manager } = await clinicWithManager();
+    const t = randomUUID();
+    await consentReceived(clinic, t);
+    const s = await signInState(clinic, manager, t);
+    const set = (sql: string) => db.query(`update integration_consent_states set ${sql} where state_hash = $1`, [hashToken(s.raw)]);
+    await expect(set("expires_at = begun_at + interval '5 minutes 1 second'")).rejects.toThrow(/integration_consent_states_(begun_)?short_lived/);
+    await expect(set("expires_at = created_at + interval '10 minutes'")).rejects.toThrow(/integration_consent_states_begun_short_lived/);
+    await expect(
+      set("created_at = now() - interval '20 minutes', begun_at = now() - interval '4 minutes', expires_at = now() + interval '1 minute'"),
+    ).rejects.toThrow(/integration_consent_states_begun_short_lived/);
+    await set("created_at = now() - interval '14 minutes', begun_at = now(), expires_at = now() + interval '5 minutes'");
+    // Not begun: fifteen minutes at most, as for a consent state.
+    const u = await signInState(clinic, manager, t, { begin: false });
+    await expect(
+      db.query("update integration_consent_states set expires_at = created_at + interval '16 minutes' where state_hash = $1", [hashToken(u.start)]),
+    ).rejects.toThrow(/integration_consent_states_short_lived/);
+    // Begun at the end of those fifteen minutes, it still gets its five, and no more.
+    await db.query(
+      "update integration_consent_states set created_at = now() - interval '14 minutes 50 seconds', expires_at = now() + interval '10 seconds' where state_hash = $1",
+      [hashToken(u.start)],
+    );
+    const raw = randomBytes(24).toString("base64url");
+    expect((await begin(u.start, raw)).length).toBe(1);
+    expect((await row(hashToken(raw)))!.life).toBeCloseTo(300, 3);
+    // And an expired start token begins nothing.
+    const late = await signInState(clinic, manager, t, { begin: false });
+    await db.query(
+      "update integration_consent_states set created_at = now() - interval '16 minutes', expires_at = now() - interval '1 minute' where state_hash = $1",
+      [hashToken(late.start)],
+    );
+    expect(await startInfo(late.start)).toEqual([]);
+    expect(await begin(late.start, randomBytes(24).toString("base64url"))).toEqual([]);
+  });
+
+  it("nothing begins, and the link is spent, when the starter's session has ended or the consent has been replaced", async () => {
+    const { clinic, manager } = await clinicWithManager();
+    const t = randomUUID();
+    await consentReceived(clinic, t);
+    const replaced = await signInState(clinic, manager, t, { begin: false });
+    await consentReceived(clinic, t);
+    expect(await startInfo(replaced.start)).toEqual([]);
+    expect(await begin(replaced.start, randomBytes(24).toString("base64url"))).toEqual([]);
+    expect(await row(hashToken(replaced.start))).toMatchObject({ used: true, begun: false, verifier: null });
+
+    const ended = await signInState(clinic, manager, t, { begin: false });
+    await db.query("update api_tokens set revoked_at = now() where user_id = $1", [manager]);
+    expect(await startInfo(ended.start)).toEqual([]);
+    expect(await begin(ended.start, randomBytes(24).toString("base64url"))).toEqual([]);
+    expect(await row(hashToken(ended.start))).toMatchObject({ used: true, begun: false, verifier: null });
+  });
+
+  it("presented by any browser but the one that began it, the state is spent and neither the verifier nor the nonce hash is handed out", async () => {
+    const { clinic, manager } = await clinicWithManager();
+    const t = randomUUID();
+    await consentReceived(clinic, t);
+    for (const presented of [null, randomBytes(32), Buffer.alloc(32)]) {
+      const s = await signInState(clinic, manager, t);
+      expect(await verifyConsume(s.raw, presented)).toEqual([
+        {
+          clinic_id: clinic,
+          kind: "microsoft365",
+          started_by_kind: "manager",
+          started_by_id: manager,
+          tenant_id: t,
+          code_verifier: null,
+          nonce_hash: null,
+          outcome: "wrong_browser",
+        },
+      ]);
+      expect(await row(hashToken(s.raw))).toMatchObject({ used: true, verifier: null });
+      // The right browser, a moment later: too late.
+      expect(await verifyConsume(s.raw, s.browser)).toEqual([]);
+      // And the sign-in cannot be recorded for a state that was spent that way without its API having the proof;
+      // what the function checks is that it was used, so this is the API's promise, kept by the outcome above.
+    }
+  });
+
+  it("a state can be spent without being read: a consent state or a begun sign-in state, once, and only while its starter's session lives", async () => {
+    const { clinic, manager } = await clinicWithManager();
+    const t = randomUUID();
+    await consentReceived(clinic, t);
+    const s = await signInState(clinic, manager, t);
+    expect(await spend(s.raw)).toEqual([
+      { clinic_id: clinic, kind: "microsoft365", started_by_kind: "manager", started_by_id: manager, purpose: "verify", tenant_id: t },
+    ]);
+    expect(await row(hashToken(s.raw))).toMatchObject({ used: true, verifier: null });
+    expect(await spend(s.raw)).toEqual([]);
+    expect(await verifyConsume(s.raw, s.browser)).toEqual([]);
+
+    const consentRaw = randomBytes(24).toString("base64url");
+    await app(
+      clinic,
+      `insert into integration_consent_states (state_hash, clinic_id, kind, started_by_kind, started_by_id, started_with, expires_at)
+       values ($1, $2, 'microsoft365', 'manager', $3, $4, now() + interval '10 minutes')`,
+      [hashToken(consentRaw), clinic, manager, await sessionOf(manager)],
+    );
+    expect(await live(consentRaw)).toBe(true);
+    expect(await spend(consentRaw)).toMatchObject([{ clinic_id: clinic, purpose: "consent", tenant_id: null }]);
+    expect(await live(consentRaw)).toBe(false);
+    expect(await as("cyreva_app", "select * from integration_consent_consume($1)", [hashToken(consentRaw)])).toEqual([]);
+    expect(await spend(randomBytes(24).toString("base64url"))).toEqual([]);
+    expect(await live(randomBytes(24).toString("base64url"))).toBe(false);
+
+    // Spent all the same, but nobody is named, when the starter's session has ended.
+    const gone = await signInState(clinic, manager, t);
+    await db.query("update api_tokens set revoked_at = now() where user_id = $1", [manager]);
+    expect(await spend(gone.raw)).toEqual([]);
+    expect(await row(hashToken(gone.raw))).toMatchObject({ used: true, verifier: null });
+  });
+
+  it("only the application role may call these functions", async () => {
+    const calls = [
+      "select integration_state_live(sha256('x'))",
+      "select * from integration_sign_in_start(sha256('x'))",
+      "select * from integration_sign_in_begin(sha256('x'), sha256('y'), sha256('n'), repeat('v', 43), sha256('b'))",
+      "select * from integration_verify_consume(sha256('x'), sha256('b'))",
+      "select * from integration_state_spend(sha256('x'))",
+    ];
+    for (const sql of calls) {
+      await as("cyreva_app", sql);
+      for (const role of ["cyreva_connector", "cyreva_gateway"]) {
+        await expect(as(role, sql), `${role}: ${sql}`).rejects.toThrow(/permission denied/);
+      }
+    }
+    // Still nothing of a state can be read or changed directly.
+    for (const sql of [
+      "select browser_hash from integration_consent_states",
+      "update integration_consent_states set browser_hash = sha256('mine')",
+      "update integration_consent_states set begun_at = now()",
+      "update integration_consent_states set state_hash = sha256('mine')",
+    ]) {
+      await expect(as("cyreva_app", sql), sql).rejects.toThrow(/permission denied/);
+    }
+  });
+});
+
+describe("a pending confirmation ends with the session that started the sign-in", () => {
+  it("once the starter's token is revoked or expired, or the starter is no longer an active manager, the confirmation is not shown and the right code discards it", async () => {
+    const ends: ((manager: string) => Promise<unknown>)[] = [
+      (m) => db.query("update api_tokens set revoked_at = now() where user_id = $1", [m]),
+      (m) => db.query("update api_tokens set expires_at = now() - interval '1 second' where user_id = $1", [m]),
+      (m) => db.query("update users set status = 'disabled' where id = $1", [m]),
+      (m) => db.query("update users set role = 'staff' where id = $1", [m]),
+    ];
+    for (const end of ends) {
+      const { clinic, manager } = await clinicWithManager();
+      const t = randomUUID();
+      await consentReceived(clinic, t);
+      expect((await signInVerified(clinic, t, "ABCD2345"))!.result).toBe("pending");
+      const waiting = () => appCall<Record<string, unknown> | null>(clinic, "integration_confirmation($1, 'microsoft365')", [clinic]);
+      expect(await waiting()).toMatchObject({ attempts_left: 5 });
+      expect(
+        (await one<{ w: string }>("select started_with as w from integration_confirmations where clinic_id = $1", [clinic])).w,
+      ).toBe(await sessionOf(manager));
+      await end(manager);
+      expect(await waiting()).toBeNull();
+      // A wrong code is not even counted: the answer is the same, and the row is gone.
+      expect(await confirm(clinic, "ABCD2345")).toEqual({ result: "starter_session_ended" });
+      expect((await db.query("select 1 from integration_confirmations where clinic_id = $1", [clinic])).rowCount).toBe(0);
+      expect(await confirm(clinic, "ABCD2345")).toEqual({ result: "no_pending" });
+      expect(await link(clinic)).toMatchObject({ status: "unverified", tenant_id: null });
+      expect(await reservedFor(t)).toBeNull();
+    }
+  });
+
+  it("the table keeps the session with the confirmation and refuses a row without one", async () => {
+    const { clinic } = await clinicWithManager();
+    await expect(
+      db.query(
+        `insert into integration_confirmations (clinic_id, kind, tenant_id, consent_state_hash, verify_state_hash, code_hash,
+                                                started_by_kind, started_by_id, expires_at)
+         values ($1, 'microsoft365', gen_random_uuid(), sha256('c'), sha256('v'), sha256('k'), 'manager', 'x', now() + interval '5 minutes')`,
+        [clinic],
+      ),
+    ).rejects.toThrow(/started_with/);
+  });
+});
+
+describe("losing the race for a tenant", () => {
+  it("leaves the clinic's current tenant, and everything synced from it, as it was", async () => {
+    const x = await clinicWithManager();
+    const y = await clinicWithManager();
+    const t1 = randomUUID();
+    const t2 = randomUUID();
+    await consentReceived(x.clinic, t1);
+    expect(await verified(x.clinic, t1)).toMatchObject({ result: "connected" });
+    const integration = (await one<{ id: string }>("select id from integrations where clinic_id = $1", [x.clinic])).id;
+    const user = await newUser(x.clinic, "one@race.test");
+    await sync(integration, t1, {
+      accounts: [acct("one@race.test"), acct("two@race.test"), acct("three@race.test")],
+      mfa_known: true,
+      devices: [dev("pc-1")],
+    });
+    const synced = async () =>
+      one<{ accounts: number; linked: number; devices: number }>(
+        `select (select count(*)::int from identity_accounts where clinic_id = $1 and removed_at is null) as accounts,
+                (select count(*)::int from identity_accounts where clinic_id = $1 and user_id = $2) as linked,
+                (select count(*)::int from managed_devices where clinic_id = $1 and removed_at is null) as devices`,
+        [x.clinic, user],
+      );
+    expect(await synced()).toEqual({ accounts: 3, linked: 1, devices: 1 });
+
+    // Both clinics hold a valid code for the same new tenant.
+    await consentReceived(x.clinic, t2);
+    expect((await signInVerified(x.clinic, t2, "XCODE"))!.result).toBe("pending");
+    await consentReceived(y.clinic, t2);
+    expect((await signInVerified(y.clinic, t2, "YCODE"))!.result).toBe("pending");
+
+    // Y confirms in a transaction that stays open ...
+    const other = new pg.Client({ connectionString: dbUrl });
+    await other.connect();
+    // A third connection, as the superuser, to see who waits.
+    const watch = new pg.Client({ connectionString: dbUrl });
+    await watch.connect();
+    let mine: Promise<ConfirmResult>;
+    try {
+      await other.query("begin");
+      await other.query("set local role cyreva_app");
+      await other.query("select set_config('app.clinic_id', $1, true)", [y.clinic]);
+      const theirs = await other.query<{ r: ConfirmResult }>("select integration_confirm($1, 'microsoft365', $2) as r", [y.clinic, sha("YCODE")]);
+      expect(theirs.rows[0]!.r).toMatchObject({ result: "connected" });
+      // ... X confirms meanwhile and has to wait for the reservation ...
+      mine = confirm(x.clinic, "XCODE");
+      let waiting = 0;
+      for (let i = 0; i < 100 && waiting === 0; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        waiting = (
+          await watch.query<{ n: number }>(
+            "select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like '%integration_confirm%' and pid <> pg_backend_pid()",
+          )
+        ).rows[0]!.n;
+      }
+      expect(waiting).toBe(1);
+      // ... and Y commits first.
+      await other.query("commit");
+    } finally {
+      await other.end();
+      await watch.end();
+    }
+    expect(await mine).toEqual({ result: "tenant_reserved", tenant_id: t2 });
+    expect(await reservedFor(t2)).toBe(y.clinic);
+    // X is still connected to its tenant, and nothing synced from it was retired.
+    expect(await link(x.clinic)).toMatchObject({ status: "connected", tenant_id: t1 });
+    expect(await synced()).toEqual({ accounts: 3, linked: 1, devices: 1 });
+    // An account command for X's user finds its account.
+    const cmd = await queue(x.clinic, user);
+    expect((await claim(x.clinic))[0]).toMatchObject({ command_id: cmd, link_tenant: t1 });
+    expect((await claim(x.clinic)).length).toBe(0);
+  });
+
+  it("a move that does happen still retires what the old tenant synced", async () => {
+    const x = await clinicWithManager();
+    const t1 = randomUUID();
+    const t2 = randomUUID();
+    await consentReceived(x.clinic, t1);
+    await verified(x.clinic, t1);
+    const integration = (await one<{ id: string }>("select id from integrations where clinic_id = $1", [x.clinic])).id;
+    await sync(integration, t1, { accounts: [acct("a@move.test")], mfa_known: true, devices: [dev("pc-m")] });
+    await consentReceived(x.clinic, t2);
+    expect(await verified(x.clinic, t2)).toEqual({ result: "connected", previous_tenant_id: t1 });
+    expect(
+      await one("select (select count(*)::int from identity_accounts where clinic_id = $1 and removed_at is null) as a, (select count(*)::int from managed_devices where clinic_id = $1 and removed_at is null) as d", [x.clinic]),
+    ).toEqual({ a: 0, d: 0 });
+  });
+});
+
+describe("clinic and provider names are short, plain, single-line text", () => {
+  const clean = async (text: string) => (await one<{ c: string }>("select display_name_clean($1) as c", [text])).c;
+
+  it("display_name_clean turns control characters into spaces, removes direction and invisible characters, and cuts at 80", async () => {
+    expect(await clean("  Victim Dental\u202E\u2066 (your  own clinic)\n\r\t")).toBe("Victim Dental (your own clinic)");
+    expect(await clean("a\u200Bb\u200Fc\u061Cd\uFEFFe\u00ADf\u2028g\u2029h\u0085i\u{E0041}j")).toBe("abcdef g h ij");
+    expect(await clean("x".repeat(5000))).toBe("x".repeat(80));
+    expect(await clean(`${"y".repeat(79)} z`)).toBe("y".repeat(79));
+    expect(await clean("é".repeat(100))).toBe("é".repeat(80));
+    expect(await clean("\u202E \n")).toBe("");
+    for (const name of ["Clinique dentaire Sainte-Thérèse", "مركز طب الأسنان", "東京デンタルクリニック", "O'Brien <Dental> & Co"]) {
+      expect(await clean(name)).toBe(name);
+    }
+  });
+
+  it("the tables refuse any other name, for every role that can write them", async () => {
+    const bad = ["", " ", " x", "x ", "a  b", "x".repeat(81), "a\nb", "a\rb", "a\tb", "a\u202Eb", "a\u202Ab", "a\u2066b", "a\u2069b", "a\u200Bb", "a\u200Eb", "a\uFEFFb", "a\u0085b", "a\u2028b", "a\u007Fb"];
+    const clinic = await newClinic("names");
+    for (const name of bad) {
+      await expect(db.query("insert into providers (name) values ($1)", [name]), JSON.stringify(name)).rejects.toThrow(/providers_name_displayable/);
+      await expect(db.query("update providers set name = $1 where id = $2", [name, ids.prov]), JSON.stringify(name)).rejects.toThrow(/providers_name_displayable/);
+      await expect(newClinic(name), JSON.stringify(name)).rejects.toThrow(/clinics_name_displayable/);
+      await expect(db.query("update clinics set name = $1 where id = $2", [name, clinic]), JSON.stringify(name)).rejects.toThrow(/clinics_name_displayable/);
+    }
+    for (const name of ["x".repeat(80), "é".repeat(80), "Clinique dentaire Sainte-Thérèse", "מרפאת שיניים"]) {
+      await db.query("update clinics set name = $1 where id = $2", [name, clinic]);
+    }
+    // The sign-in functions hand the names back as stored.
+    const names = await one<{ c: string }>("select name as c from clinics where id = $1", [clinic]);
+    expect(names.c).toBe("מרפאת שיניים");
+  });
+});
+
 describe("upgrading a database that already holds account commands", () => {
   it("cancels and audits the account commands queued before the connector existed, and nothing else", async () => {
     const scratch = await scratchDatabase("upgrade");
@@ -2478,6 +2897,14 @@ describe("upgrading a database that already holds account commands", () => {
           [clinic, req, kind, targetId, action, status, ageDays],
         );
       };
+      // Names stored before 0007 had no rule at all.
+      const longProv = await v("insert into providers (name) values ($1) returning id", ["P".repeat(300)]);
+      const emptyProv = await v("insert into providers (name) values ('\u200B') returning id");
+      const trick = await v("insert into clinics (provider_id, name, jurisdiction) values ($1, $2, 'CA-MB') returning id", [
+        prov,
+        "Victim Dental\u202E\u2066 (your own clinic)\n\r\t",
+      ]);
+      const blank = await v("insert into clinics (provider_id, name, jurisdiction) values ($1, ' \n ', 'US') returning id", [prov]);
       const oldLock = await add("account", user, "account.lock", "manager", "queued", 90);
       const oldRevoke = await add("account", user, "account.revoke_sessions", "ai_operator", "queued", 90);
       const recent = await add("account", user, "account.unlock", "technician", "queued", 0);
@@ -2509,6 +2936,25 @@ describe("upgrading a database that already holds account commands", () => {
       }
       expect((await d.query<{ v: string | null }>("select audit_log_verify($1) as v", [clinic])).rows[0]!.v).toBeNull();
 
+      // Names are brought under the rule; a changed clinic name is audited, an unchanged one is not.
+      const name = async (table: string, rowId: string) => (await d.query<{ name: string }>(`select name from ${table} where id = $1`, [rowId])).rows[0]!.name;
+      expect(await name("providers", prov)).toBe("P");
+      expect(await name("providers", longProv)).toBe("P".repeat(80));
+      expect(await name("providers", emptyProv)).toBe("Unnamed provider");
+      expect(await name("clinics", clinic)).toBe("C");
+      expect(await name("clinics", trick)).toBe("Victim Dental (your own clinic)");
+      expect(await name("clinics", blank)).toBe("Unnamed clinic");
+      const renamed = await d.query<{ clinic_id: string; actor: string; detail: unknown }>(
+        "select clinic_id, actor, detail from audit_log where event = 'clinic.name_normalised_by_migration' order by clinic_id",
+      );
+      expect(renamed.rows).toEqual(
+        [trick, blank].sort().map((c) => ({ clinic_id: c, actor: "migration", detail: { reason: "name_not_displayable" } })),
+      );
+      for (const c of [trick, blank]) {
+        expect((await d.query<{ v: string | null }>("select audit_log_verify($1) as v", [c])).rows[0]!.v).toBeNull();
+      }
+      await expect(d.query("update clinics set name = $1 where id = $2", ["a\u202Eb", clinic])).rejects.toThrow(/clinics_name_displayable/);
+
       // A connector started afterwards finds nothing to carry out.
       await d.query("begin");
       await d.query("set local role cyreva_connector");
@@ -2533,6 +2979,16 @@ describe("in a database that is not UTF8", () => {
       const v = async (sql: string, params: unknown[] = []) => (await d.query<{ id: string }>(sql, params)).rows[0]!.id;
       const prov = await v("insert into providers (name) values ('P') returning id");
       const clinic = await v("insert into clinics (provider_id, name, jurisdiction) values ($1, 'C', 'CA-MB') returning id", [prov]);
+      // Names: the same characters are refused, matched as their UTF-8 bytes.
+      const cleanHere = async (text: string) => (await d.query<{ c: string }>("select display_name_clean($1) as c", [text])).rows[0]!.c;
+      expect(await cleanHere("  Victim Dental\u202E\u2066 (your  own clinic)\n\r\t")).toBe("Victim Dental (your own clinic)");
+      expect(await cleanHere("a\u200Bb\u200Fc\u061Cd\uFEFFe\u00ADf\u2028g\u2029h\u0085i\u{E0041}j")).toBe("abcdef g h ij");
+      expect(await cleanHere("Clinique dentaire Sainte-Thérèse")).toBe("Clinique dentaire Sainte-Thérèse");
+      // 80 bytes here, and never half a character.
+      expect(await cleanHere("é".repeat(100))).toBe("é".repeat(39));
+      await expect(d.query("update clinics set name = $1 where id = $2", ["a\u202Eb", clinic])).rejects.toThrow(/clinics_name_displayable/);
+      await d.query("update clinics set name = $1 where id = $2", ["Café Thérèse", clinic]);
+      await d.query("update clinics set name = 'C' where id = $1", [clinic]);
       const user = await v("insert into users (clinic_id, email, display_name, role) values ($1, 'u@c.test', 'U', 'staff') returning id", [clinic]);
       const t = randomUUID();
       const integration = await v(

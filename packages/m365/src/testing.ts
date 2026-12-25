@@ -176,6 +176,25 @@ export class FakeGraph {
    * Only a tenant-specific authority is accepted, never "common".
    */
   signIn(authorizeUrl: string, who: FakeSignIn = {}): string {
+    const a = this.signInAnswer(authorizeUrl, who);
+    if (a.mode === "form_post") throw new Error("a form_post answer is not an address; use signInAnswer");
+    const back = new URL(a.redirectUri);
+    const params = new URLSearchParams({ code: a.code, state: a.state });
+    if (a.mode === "fragment") back.hash = params.toString();
+    else for (const [k, v] of params) back.searchParams.set(k, v);
+    return back.toString();
+  }
+
+  /**
+   * The same sign-in, with the way the answer travels. We believe Microsoft
+   * honours response_mode on a code request: "query" (what we ask for),
+   * "fragment" (the browser keeps the answer after "#" and the server never
+   * sees it) and "form_post" (the browser POSTs it as a form).
+   */
+  signInAnswer(
+    authorizeUrl: string,
+    who: FakeSignIn = {},
+  ): { mode: "query" | "fragment" | "form_post"; redirectUri: string; code: string; state: string } {
     const u = new URL(authorizeUrl);
     const m = /^\/([0-9a-f-]{36})\/oauth2\/v2\.0\/authorize$/.exec(u.pathname);
     if (u.protocol !== "https:" || u.host !== LOGIN || !m) throw new Error("not a tenant-specific authorize address");
@@ -190,6 +209,10 @@ export class FakeGraph {
     if (need("response_type") !== "code") throw new Error("response_type must be code");
     if (!need("scope").split(" ").includes("openid")) throw new Error("scope must include openid");
     if (need("code_challenge_method") !== "S256") throw new Error("code_challenge_method must be S256");
+    const modes = p.getAll("response_mode");
+    if (modes.length > 1) throw new Error("authorize request has more than one response_mode");
+    const mode = modes[0] ?? "query";
+    if (mode !== "query" && mode !== "fragment" && mode !== "form_post") throw new Error("unknown response_mode");
     const code = `fake-code-${randomUUID()}`;
     this.codes.set(code, {
       tenant: m[1]!,
@@ -200,10 +223,7 @@ export class FakeGraph {
       who,
       used: false,
     });
-    const back = new URL(need("redirect_uri"));
-    back.searchParams.set("code", code);
-    back.searchParams.set("state", need("state"));
-    return back.toString();
+    return { mode, redirectUri: need("redirect_uri"), code, state: need("state") };
   }
 
   private idToken(c: IssuedCode): string {

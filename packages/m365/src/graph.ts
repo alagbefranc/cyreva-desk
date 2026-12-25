@@ -107,7 +107,8 @@ export interface IntuneDevice {
   lastSyncDateTime: string | null;
 }
 
-const LOGIN_ORIGIN = "https://login.microsoftonline.com";
+/** The one origin sign-ins and consents are sent to. */
+export const LOGIN_ORIGIN = "https://login.microsoftonline.com";
 const GRAPH_ORIGIN = "https://graph.microsoft.com";
 const GRAPH_BASE = `${GRAPH_ORIGIN}/v1.0`;
 const GRAPH_SCOPE = `${GRAPH_ORIGIN}/.default`;

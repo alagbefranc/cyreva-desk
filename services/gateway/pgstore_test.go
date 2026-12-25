@@ -114,6 +114,12 @@ func setupPGWith(t *testing.T, poolConns int, pgOpts gateway.PGOptions, limits g
 		t.Fatal(err)
 	}
 
+	// Tests enrol back to back from one address; the limit per address has
+	// its own tests.
+	if limits.EnrolPerAddress == 0 {
+		limits.EnrolPerAddress = -1
+	}
+
 	storeURL := *u
 	if poolConns > 0 {
 		q := storeURL.Query()
