@@ -1302,24 +1302,165 @@ describe("dismissing and closing", () => {
   });
 });
 
+describe("a list of alerts longer than a page", () => {
+  const RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+  interface Page {
+    alerts: { id: string; severity: string; createdAt: string; status: string }[];
+    total: number;
+    hasMore: boolean;
+    nextAfter: string | null;
+  }
+
+  /** The oldest alert is critical, the next oldest high, and `newer` low and medium ones follow. */
+  async function crowded(newer: number): Promise<{ c: Clinic; critical: string; high: string }> {
+    const c = await mkClinic(1, { allow: null, autonomy: false });
+    // Written by the database's owner: a device may report only so many an
+    // hour. Each is marked as answered already ("nothing requested"), so that
+    // the responder of another test has nothing to do here.
+    const add = (severity: string, minutesAgo: number) =>
+      one(
+        `insert into alerts (clinic_id, device_id, kind, severity, dedup_key, detail, created_at,
+                             response_outcome, response_reason, responded_at)
+         values ($1, $2, 'decoy.touched', $3, $4, '{"operation":"write"}'::jsonb, now() - make_interval(mins => $5),
+                 'not_requested', 'test', now()) returning id`,
+        [c.id, c.devices[0], severity, `k-${randomUUID()}`, minutesAgo],
+      );
+    const critical = await add("critical", newer + 2);
+    const high = await add("high", newer + 1);
+    await pool.query(
+      `insert into alerts (clinic_id, device_id, kind, severity, dedup_key, detail, created_at,
+                           response_outcome, response_reason, responded_at)
+       select $1, $2, 'decoy.touched', case when n % 4 = 0 then 'medium' else 'low' end, 'k-' || gen_random_uuid(),
+              '{"operation":"write"}'::jsonb, now() - make_interval(mins => $3 - n), 'not_requested', 'test', now()
+       from generate_series(1, $3) n`,
+      [c.id, c.devices[0], newer],
+    );
+    return { c, critical, high };
+  }
+  const page = async (token: string, clinicId: string, query: string) => {
+    const r = await api(token, "GET", `${clinicId}/alerts?${query}`);
+    expect(r.statusCode, r.body).toBe(200);
+    return r.json() as Page;
+  };
+
+  it("puts the most severe first, so a critical alert is never the one cut, and says how many there are", async () => {
+    const { c, critical, high } = await crowded(200);
+    const first = await page(c.manager, c.id, "status=open&limit=100");
+    expect(first.alerts).toHaveLength(100);
+    // The oldest two alerts of 202 lead the list: they are the most severe.
+    expect(first.alerts.slice(0, 2).map((a) => a.id)).toEqual([critical, high]);
+    expect([first.total, first.hasMore]).toEqual([202, true]);
+    expect(first.nextAfter).toBe(first.alerts[99]!.id);
+    // Within a severity the newest come first.
+    for (let i = 1; i < first.alerts.length; i++) {
+      const [a, b] = [first.alerts[i - 1]!, first.alerts[i]!];
+      expect(RANK[a.severity]! <= RANK[b.severity]!, `row ${i} is more severe than the one before`).toBe(true);
+      if (a.severity === b.severity) expect(a.createdAt >= b.createdAt, `row ${i} is newer than the one before`).toBe(true);
+    }
+    // The default page is still 50 and is ordered the same way.
+    const short = await page(c.manager, c.id, "status=open");
+    expect(short.alerts.map((a) => a.id)).toEqual(first.alerts.slice(0, 50).map((a) => a.id));
+    expect([short.total, short.hasMore]).toEqual([202, true]);
+  });
+
+  it("pages to the very last alert with `after`, each alert exactly once", async () => {
+    const { c } = await crowded(200);
+    const seen: string[] = [];
+    let after: string | null = null;
+    let pages = 0;
+    do {
+      const p: Page = await page(c.manager, c.id, `status=open&limit=100${after === null ? "" : `&after=${after}`}`);
+      expect(p.total).toBe(202);
+      seen.push(...p.alerts.map((a) => a.id));
+      expect(p.hasMore).toBe(p.nextAfter !== null);
+      after = p.nextAfter;
+      pages++;
+    } while (after !== null);
+    expect(pages).toBe(3);
+    expect(seen).toHaveLength(202);
+    expect(new Set(seen).size).toBe(202);
+    // The filters count too: `total` is what matches them, on every page.
+    const medium = await page(c.manager, c.id, "status=open&severity=medium&limit=10");
+    expect([medium.alerts.length, medium.total, medium.hasMore]).toEqual([10, 50, true]);
+    const last = await page(c.manager, c.id, "status=open&severity=critical");
+    expect([last.alerts.length, last.total, last.hasMore, last.nextAfter]).toEqual([1, 1, false, null]);
+  });
+
+  it("keeps its place when the alert it pages from has since left the list", async () => {
+    const { c } = await crowded(120);
+    const first = await page(c.manager, c.id, "status=open&limit=100");
+    const cursor = first.nextAfter!;
+    const done = await api(c.manager, "POST", `${c.id}/alerts/${cursor}/dismiss`, { reason: "seen" });
+    expect(done.statusCode, done.body).toBe(200);
+    const rest = await page(c.manager, c.id, `status=open&limit=100&after=${cursor}`);
+    expect([rest.alerts.length, rest.total, rest.hasMore]).toEqual([22, 121, false]);
+    expect(rest.alerts.some((a) => first.alerts.some((b) => b.id === a.id))).toBe(false);
+  });
+
+  it("answers 400 to a cursor that is not an alert of this clinic", async () => {
+    const { c } = await crowded(1);
+    const other = await crowded(1);
+    for (const after of ["x", "123", randomUUID(), other.critical]) {
+      expect((await api(c.manager, "GET", `${c.id}/alerts?after=${after}`)).statusCode, after).toBe(400);
+    }
+  });
+});
+
 describe("the care-safe allow-list", () => {
   it("a technician or manager sets it; it is audited; the AI operator cannot", async () => {
     const c = await mkClinic(1, { allow: null });
-    expect((await api(t.ai, "GET", `${c.id}/isolation-allow-list`)).json()).toEqual({ set: false, allow: [], setBy: null, setAt: null });
+    expect((await api(t.ai, "GET", `${c.id}/isolation-allow-list`)).json()).toEqual({ set: false, allow: [], setBy: null, setAt: null, version: 0 });
     expect((await api(t.ai, "PUT", `${c.id}/isolation-allow-list`, { allow: ["0.0.0.0/8"] })).statusCode).toBe(403);
     const put = await api(t.tech, "PUT", `${c.id}/isolation-allow-list`, { allow: ["EHR.example.test", " 10.20.0.0/16 ", "ehr.example.test", "2001:db8:1::/48", "192.0.2.7"] });
     expect(put.statusCode, put.body).toBe(200);
     const want = ["ehr.example.test", "10.20.0.0/16", "2001:db8:1::/48", "192.0.2.7"];
-    expect(put.json()).toEqual({ set: true, allow: want });
+    expect(put.json()).toMatchObject({ set: true, allow: want, setBy: "technician:tech-1", version: 1 });
     expect((await api(c.manager, "GET", `${c.id}/isolation-allow-list`)).json()).toMatchObject({ set: true, allow: want, setBy: "technician:tech-1" });
-    expect((await audits(c.id, "isolation_allowlist.changed"))[0]).toEqual({ actor: "technician:tech-1", detail: { entries: 4, allow: want.join(",") } });
+    expect((await audits(c.id, "isolation_allowlist.changed"))[0]).toEqual({ actor: "technician:tech-1", detail: { entries: 4, allow: want.join(","), version: 1 } });
     // The next response carries exactly this list.
     await report(c.devices[0]!);
     await pass();
     expect((await commands(c.id))[0]!.params).toEqual({ allow: want.join(",") });
     // A manager can change it, also to "nothing reachable".
-    expect((await api(c.manager, "PUT", `${c.id}/isolation-allow-list`, { allow: [] })).json()).toEqual({ set: true, allow: [] });
+    expect((await api(c.manager, "PUT", `${c.id}/isolation-allow-list`, { allow: [] })).json()).toMatchObject({ set: true, allow: [], version: 2 });
     expect((await api(t.techOther, "PUT", `${c.id}/isolation-allow-list`, { allow: [] })).statusCode).toBe(404);
+  });
+
+  it("a save says which version it was based on, and is refused with 409 when the list has changed since", async () => {
+    const c = await mkClinic(1, { allow: null });
+    const list = () => api(c.manager, "GET", `${c.id}/isolation-allow-list`);
+    const save = (token: string, allow: string[], basedOnVersion?: number) =>
+      api(token, "PUT", `${c.id}/isolation-allow-list`, basedOnVersion === undefined ? { allow } : { allow, basedOnVersion });
+    // Nobody has set a list: version 0, and a first save based on 0 is taken.
+    expect((await list()).json().version).toBe(0);
+    const first = await save(t.tech, ["10.20.0.5", "ehr.example.test", "labs.example.test"], 0);
+    expect([first.statusCode, first.json().version]).toEqual([200, 1]);
+    // The manager opens the editor on version 1 ...
+    const opened = (await list()).json();
+    expect(opened).toMatchObject({ version: 1, allow: ["10.20.0.5", "ehr.example.test", "labs.example.test"] });
+    // ... and meanwhile the technician removes an entry.
+    const removed = await save(t.tech, ["10.20.0.5", "ehr.example.test"], 1);
+    expect([removed.statusCode, removed.json().version]).toEqual([200, 2]);
+    // The manager's save would put the removed entry back. It is refused and nothing is written.
+    const stale = await save(c.manager, [...opened.allow, "printer.example.test"], opened.version);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json()).toEqual({ error: "the allow-list has changed since it was read", code: "allow_list_changed", version: 2 });
+    expect((await list()).json()).toMatchObject({ version: 2, allow: ["10.20.0.5", "ehr.example.test"], setBy: "technician:tech-1" });
+    expect(await audits(c.id, "isolation_allowlist.changed")).toHaveLength(2);
+    // A first save that believes there is no list yet is refused the same way.
+    expect((await save(c.manager, [], 0)).statusCode).toBe(409);
+    // Based on what is there now, it is taken, and the version moves on.
+    const fresh = await save(c.manager, ["10.20.0.5", "ehr.example.test", "printer.example.test"], 2);
+    expect([fresh.statusCode, fresh.json().version]).toEqual([200, 3]);
+    expect((await list()).json()).toMatchObject({ version: 3, setBy: expect.stringMatching(/^manager:/) });
+    // Without a version a save replaces what is there, as it always did.
+    expect((await save(t.tech, ["10.20.0.5"])).json()).toMatchObject({ version: 4, allow: ["10.20.0.5"] });
+    // The version is a whole number, and the database counts it whatever a writer sends.
+    for (const bad of [-1, 1.5, "4", null]) {
+      expect((await api(t.tech, "PUT", `${c.id}/isolation-allow-list`, { allow: [], basedOnVersion: bad })).statusCode, String(bad)).toBe(400);
+    }
+    await pool.query("update clinic_isolation_allowlists set version = 99, allow = '10.0.0.1' where clinic_id = $1", [c.id]);
+    expect((await list()).json().version).toBe(5);
   });
 
   it("refuses what the agent would refuse", async () => {

@@ -1,0 +1,19 @@
+{
+  "name": "@cyreva/portal",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.server.json && tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.test.json",
+    "build": "tsc -p tsconfig.client.json",
+    "test": "vitest run",
+    "e2e": "vitest run --config vitest.e2e.config.ts",
+    "start": "node --experimental-strip-types src/server/main.ts",
+    "shots": "node --experimental-strip-types e2e/shots.ts"
+  },
+  "devDependencies": {
+    "@cyreva/db": "workspace:*",
+    "@types/pg": "^8.11.0",
+    "pg": "^8.13.0"
+  }
+}

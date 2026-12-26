@@ -15,15 +15,20 @@ manager. See the [design and plan](docs/plans/2026-12-24-cyreva-desk-design.md).
 | `packages/m365` | Microsoft Graph client for the Microsoft 365 connection: app-only tokens per tenant, paging, throttling, the read calls for sync, three account actions, and the reads and rules of account takeover detection (sign-ins, inbox rules, application consents). Written without access to Microsoft's documentation and **never run against real Microsoft 365** |
 | `services/connector` | Worker that syncs each connected clinic's Microsoft 365 accounts and managed devices carries out queued account commands, and reads each tenant's account takeover signals, through a database role with no table access. Observe mode unless started with `--enforce` (reading signals changes nothing and runs in both modes) |
 | `services/operator` | The AI operator, first slice: a separate process that talks only to the API, with the `ai_operator` token (no database login, no Graph, no gateway). It works on open alerts (an assessment, at most the one containment action the alert's kind allows, an incident notice for the manager), on support tickets (a reply, or a hand-over to a person). The daily brief is written by the API's own code, without a model. The model is behind an interface; every test runs against a scripted fake, and the adapter for the Claude API has **never sent a request** |
+| `apps/portal` | The clinic manager's web portal, first slice: six screens over the API (requests waiting for a decision, alerts, computers, help requests, updates, safety settings), served by a small server that holds no secret, no session and no database connection. **Its sign-in is a development one: a pasted API token.** See "The manager portal" below |
 | `agent` | Endpoint agent: enrol, store identity, check in, report inventory, carry out a closed list of commands and report each result, open a support ticket, place and watch decoy files and report a touched one as an alert (Go; builds for Windows, macOS, Linux) |
 | `internal/protocol` | Wire types and request signing shared by agent and gateway |
 | `docs/adr` | Architecture decision records |
 
 How a change reaches a device: a caller (the AI operator, a technician or a
 manager) posts an action request to the API. The policy engine decides. If
-the decision is to run it, a command is queued; the gateway hands it to the
+the decision is to run it and the action has an executor (the agent for a
+device action, the Microsoft 365 connector for three account actions), a
+command is queued; the gateway hands it to the
 device at its next check-in. Irreversible actions wait for a manager's
-approval first. The device decides what to do with the command (simulate it,
+approval first. An action with no executor (a report to the regulator, a
+deletion of data or of an account, a message action) queues no command: an
+approval of one is recorded as `approved_not_run`. The device decides what to do with the command (simulate it,
 carry it out, or refuse it) and reports one final result at its following
 check-in. The result also acknowledges the command, and only then is it
 marked delivered. `GET /v1/clinics/<id>/actions` shows the result as
@@ -39,7 +44,8 @@ target is a user, and the connector, not a device, claims them. See
 
 What the audit log records: enrolment token creation, device enrolment,
 every action request with the policy decision, approvals and refused
-approvals, autonomy changes, the AI kill switch, every hand-over of a command
+approvals, a manager's refusal of a waiting request (`action.declined`),
+autonomy changes, the AI kill switch, every hand-over of a command
 to a device (`command.sent`, including re-sends), its acknowledgement
 (`command.delivered`), the result the device reported (`command.result`),
 and commands cancelled by a kill switch
@@ -74,8 +80,13 @@ the server; any run of the firewall commands on a real Windows or macOS
 machine (see "What the agent does with a command");
 access control on the agent's key file
 on Windows (see below);
-tier 2 actions do not yet lapse when unconfirmed; human sign-in (API callers
-use bearer tokens); the web apps, any run of the AI operator with a real
+tier 2 actions do not yet lapse when unconfirmed; an executor for any
+clinic-level action, any message action or any account action but the
+connector's three (the API records the decision and queues nothing for
+them); human sign-in (API callers
+use bearer tokens; the manager portal's sign-in is a pasted token); the
+technician console and every web app but the first slice of the manager
+portal; any run of the AI operator with a real
 model (its reply quality, assessment quality and resistance to instructions
 hidden in clinic text are unmeasured; see
 [ADR 0011](docs/adr/0011-ai-operator.md)), integrations other than
@@ -107,19 +118,31 @@ and `psql`.
 pnpm install
 export TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
 pnpm typecheck
-pnpm test        # policy engine, database, Graph client, API, connector and AI operator
+pnpm test        # policy engine, database, Graph client, API, connector, AI operator, and the portal's unit tests
 pnpm test:go     # gateway and agent
+
+# the manager portal end to end: a real API process on a database of its own, the
+# real portal server, and Chromium (needs Playwright, see "The manager portal")
+CYREVA_ALLOW_PRIVILEGED_DB=1 pnpm --filter @cyreva/portal e2e
 
 # end to end, with the real API, gateway and agent, against an EMPTY database
 DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/cyreva_smoke scripts/smoke.sh
 ```
 
-The smoke test listens on 127.0.0.1:18080 (API) and :18443 (gateway); set
-`SMOKE_API_PORT` and `SMOKE_GATEWAY_PORT` to change them. Its agent runs in
+The smoke test listens on 127.0.0.1:18080 (API), :18443 (gateway) and
+:18081 (manager portal); set `SMOKE_API_PORT`, `SMOKE_GATEWAY_PORT` and
+`SMOKE_PORTAL_PORT` to change them. It builds and starts the portal beside
+the API and checks that its page carries the Content-Security-Policy, that
+a manager's token reaches `GET /v1/me` through it, that a route which is not
+a manager's (`POST enrolment-tokens`) is 404 there, and that a manager can
+refuse a waiting wipe through it, after which no command exists for it. Its agent runs in
 observe mode, so it changes nothing on the machine. It ends by checking that
 both commands reached status `delivered`, that the audit log holds their
 `command.delivered` entries, and that the API shows the isolation as
-`simulated` and the wipe as `refused`. Before that it shows that the AI
+`simulated` and the wipe as `refused`. It also has a manager approve a
+report to the regulator, which nothing can carry out: the approval is on
+record, the request is `approved_not_run` and no command exists for it
+(see "API changes that came with the portal"). Before that it shows that the AI
 operator's token reads nothing until a technician switches the operator on
 for the clinic, and that an action it asks for with no alert behind it is
 refused. Then the agent opens a support ticket through the gateway, and the
@@ -177,6 +200,135 @@ a developer machine or the smoke test.
 
 The bootstrap script, the plain-HTTP listeners and running services as a
 database superuser are for a developer machine only.
+
+### The manager portal
+
+`apps/portal` is the first slice of the clinic manager's web portal
+([ADR 0012](docs/adr/0012-manager-portal.md)).
+
+```sh
+pnpm --filter @cyreva/portal build      # compiles the client to apps/portal/dist/client
+pnpm --filter @cyreva/portal start      # http://127.0.0.1:8081, talking to the API on :8080
+```
+
+Open http://127.0.0.1:8081 and paste the **manager** token the bootstrap
+script printed. Settings, all optional: `PORTAL_PORT` (8081), `HOST`
+(127.0.0.1), `PORTAL_API_URL` (`http://127.0.0.1:8080`; must be https, or
+http on a loopback address) and `PORTAL_ORIGIN` (the address browsers use
+for the portal; `http://127.0.0.1:<port>` unless set).
+
+What a manager can do in it:
+
+| Screen | What it shows and does |
+|---|---|
+| Waiting for you | Requests that wait for a manager's decision: every tier 3 action a technician or manager asks for (`device.wipe`, `account.delete`, `account.offboard_permanent`, `data.delete`, `breach.notify_regulator`, `breach.notify_individuals`). An approved wipe is sent to the computer's agent, which refuses it in this version; the other five have no executor at all, so an approval of one is recorded and nothing is sent anywhere (`executable: false`, see below). The card shows the action, the target by name and full id, every parameter, and what approving would do. For an action nothing can carry out it says instead "Cyreva Desk cannot carry this out yet. Approving only records your decision"; for a wipe it adds that the program on the computer will refuse. Before a dialog opens the request is read again: if it is gone, or its action, target, parameters or the target's name differ from the card, the page says "This request changed" and stops. **Approve** then shows the request as just read, with a box to tick; **Refuse** shows the request and what refusing means ("The computer will not be erased…"), without the warning about approving. What is sent is exactly the action, target and parameters that were shown. While a decision is on its way the card says so and its buttons do nothing. A decision that gets no definite answer (the portal's 15-second limit, a broken connection, a 5xx) is reported as "We could not confirm whether your decision went through", never as "nothing was changed", and both lists are read again. The newest 100 waiting requests are shown, with a count of the rest and "Show older requests". Below: decided requests, asked of the API by themselves ten at a time, each with its settings, the manager's decision and its time, and what became of it as the API reports it |
+| Alerts | Alerts that are not closed (open, being handled, contained), the most serious first and then the newest, with severity in words: the first 100 of each status, a line saying how many are not shown, and "Show older alerts". One alert with what was reported; what was done about it, which begins with what has actually happened so far ("Nothing has been done yet. The request is waiting for the computer to check in.", "It did not work…", "Practice run only. Nothing was changed.") and the computer's state now, and only then what was decided; and the notice written about it |
+| Computers | Enrolled computers; whether Cyreva Desk has cut each off from the network ("Not cut off by Cyreva Desk" is not an all-clear and is not drawn as one); when it was last seen, with "Has never reported" or "Not heard from for N days" for a computer silent for two days or more; what it reported about itself |
+| Help requests | The clinic's tickets and their public messages; open a request; reply |
+| Updates | Daily summaries (written by the platform) and security notices (platform facts, and the AI operator's assessment in a labelled block) |
+| Safety settings | The kill switch ("Stop all automatic actions": one click to stop, a question before allowing again), whether the AI operator is on (read-only), and the list of what a cut-off computer may still reach, edited with a review step. The list is read again when the review is asked for and once more before the save, and the save names the version it was based on: if someone else changed the list meanwhile, nothing is saved, the page says so, shows the current list and keeps what was typed |
+
+On every screen: a banner while automatic actions are stopped, for the
+clinic or by Cyreva for everyone. Each list refreshes every 30 seconds
+while the tab is visible, except a list that holds the keyboard focus or
+sits under an open dialog or editor; a refresh that brings nothing new
+redraws nothing, and one that does puts the focus and any opened details
+back. An answer the page cannot read is shown as that, never as an empty
+list, and entries it cannot read are counted on the page. What is still
+wrong or missing is listed under "Known limits" in ADR 0012.
+
+**The sign-in is a development sign-in, not a product sign-in.** It is
+this, and no more:
+
+- The manager pastes a long-lived API bearer token, issued by the bootstrap
+  script (or `issueApiToken`). There is no password, no second factor, no
+  single sign-on, and no identity beyond the user the token was issued for.
+- The token is kept in one variable in the page's memory: not in a cookie,
+  not in `localStorage` or `sessionStorage`, never in a URL. A reload, a
+  closed tab, "Sign out", a 401 from the API or 15 minutes without input
+  clears it, and the next visit asks for it again. When a sign-in ends by
+  itself (a 401, the 15 minutes), the screen the manager was on and what
+  they had typed into "Ask for help" are kept in the page's memory, and
+  only there: the same manager signing in again in that tab gets both
+  back; anyone else, or a reload, gets neither.
+- "Sign out" only clears the tab. The token stays valid until it is
+  revoked in the database; there is no server-side session, no list of
+  sessions, and no revocation from the portal.
+- Any script that ran in the page could use the token. The page's
+  Content-Security-Policy (no inline script, nothing from another origin,
+  Trusted Types) and the way the client builds the page (text nodes only)
+  are there so that none does.
+- It runs over plain HTTP on a loopback address. It must not be exposed to
+  a network like this.
+
+Before any clinic uses it, this must be replaced by single sign-on
+(Microsoft or Google) or passkeys with mandatory multi-factor
+authentication, a server-held session in a `__Host-` cookie with CSRF
+protection, short-lived API credentials minted per session and revoked on
+sign-out, and TLS with HSTS (ADR 0012, "Before a pilot").
+
+How text is treated: everything the API marks as untrusted (computer names
+and facts, ticket text, alert detail, result text, the clinic's and users'
+names) and everything a model wrote is put on the page as text and nothing
+else; never as HTML and never as a link. Text a model wrote sits in a
+bordered block headed "Written by the AI assistant. Check before acting on
+it."
+
+The portal server forwards only the routes these screens use. Of what the
+browser sent it passes on the `Authorization` header, `content-type`,
+`accept` and the request body, and nothing else (no cookie is ever read,
+set or forwarded). A technician's, the AI operator's or the connector's
+route is a 404 at the portal. The API remains the tenancy boundary: the
+portal adds nothing to what a manager's token may see. The portal server
+does not check whose token it forwards: a technician's or the AI
+operator's token works through it on the routes it allows, exactly as it
+does against the API itself. Only the sign-in screen refuses a token that
+is not a manager's (ADR 0012, decision 2).
+
+API changes that came with the portal (migrations 0012 and 0013):
+
+| Route | What it does |
+|---|---|
+| `GET /v1/me` | Who the token is: `kind`, `principalId`, `clinicId`, `providerId`, and for a manager the clinic (`id`, `name`) and the user (`displayName`, `role`, `status`); names are marked untrusted |
+| `GET /v1/clinics/<id>/ai-kill-switch` | `{on, platformOn}`: the clinic's switch and the platform's. Technician or manager |
+| `POST /v1/clinics/<id>/actions/<id>/approve` | Unchanged in what it checks. What follows an approval now depends on whether a command for the action has anywhere to go: if so (`device.wipe`, which goes to the agent) the request is `dispatched` and its command queued, as before; if not (`account.delete`, `account.offboard_permanent`, `data.delete`, `breach.notify_regulator`, `breach.notify_individuals`) the approval is recorded (`action_approvals`, audit `action.approved` with `executable: false, command_queued: false`), the request becomes `approved_not_run`, and **no command is queued**. The answer is `{id, status, executable}` |
+| `POST /v1/clinics/<id>/actions/<id>/decline` | A manager refuses a request that waits for approval. Same body as approve (`action`, `targetId`, `params`), taken under the same locks in the same order, with the same echo check and the same check that the decider is an active manager of the clinic; a body that does not match is 409 and audited as `action.approval_refused`. Unlike approve, the policy engine is not consulted (declining runs nothing) and a manager may decline a request they made themselves. The request becomes `declined`, which is final: no command is ever made for it. Audited as `action.declined` |
+| `POST /v1/clinics/<id>/actions` | The answer now carries `executable`. A request the policy lets run at once (`outcome: execute`) for an action with no executor (`message.*`, `clinic.change_policy`, `account.reset_password`, `account.disable_extended`) is recorded with status `not_run` and queues no command; before, it was `dispatched` with a command nobody would collect |
+| `GET /v1/clinics/<id>/actions` | Newest first by when asked (`status=decided`: by when decided, latest first), in pages: `?limit=` (100 when absent; a value outside 1 to 100 is clamped to that range) and `?after=<id of the last row of the page before>`. `?status=` takes one status (`dispatched`, `pending_approval`, `not_run`, `cancelled`, `completed`, `failed`, `declined`, `approved_not_run`) or `decided`: every request that needed a manager's decision and no longer waits for it. The answer is `{actions, total, hasMore, nextAfter}`; `total` counts what matches the status on every page. Each row has `executable` (whether a command for the action has anywhere to go: true for every device action, which the agent takes, and for the connector's `account.revoke_sessions`, `account.lock`, `account.unlock`; false for everything else), `executor` (`agent`, `connector` or null), `supported` (whether that executor carries the action out in this version: true for the agent's `device.restart`, `device.lock`, `device.isolate`, `device.release` and the connector's three; false for `device.wipe` and `device.patch`, which the agent answers with `refused`), `decision` (`approved`, `declined` or null) with `decidedAt`, and `target: {kind, name}`. The name (a computer's hostname, a staff member's display name, the clinic's name; marked untrusted) is given to a manager and a technician and is `null` for the AI operator |
+| `GET /v1/clinics/<id>/alerts` | Ordered by severity (critical first), then newest first, so that a list longer than a page never cuts a critical alert in favour of newer low ones. Pages with `?limit=` (50 when absent; a value outside 1 to 100 is clamped to that range) and `?after=<id of the last alert of the page before>`; the answer is `{alerts, total, hasMore, nextAfter}` |
+| `GET` and `PUT /v1/clinics/<id>/isolation-allow-list` | `GET` returns `version` (0 while no list is set; the database adds one at each change). `PUT` takes an optional `basedOnVersion`: when it is not the current version the answer is 409 `{error, code: "allow_list_changed", version}` and nothing is written. Without it a save replaces the list as before. The answer to a save carries `version`, `setBy` and `setAt` |
+
+A device can no longer enrol under a name that is not one line of text: the
+gateway answers 400 to a hostname with a control character (every line break
+and tab is one) or a Unicode line or paragraph separator, and the database
+refuses the same on any insert into `devices` and any change of a hostname
+(`CY028`, migration 0013). A device that already has such a name keeps
+working and keeps its name.
+
+Every API response now carries `cache-control: no-store` unless a route set
+its own. The API still sends no CORS headers: the portal is served from its
+own origin and calls the API from its server, not from the browser.
+
+Playwright, which the end-to-end tests drive Chromium with, is deliberately
+not in `package.json` or the lockfile. The tests load it with `require`,
+so it is found through `NODE_PATH`. CI installs version 1.63.0 for its
+`portal-e2e` job only; locally:
+
+```sh
+npm install --prefix /tmp/pw --no-save playwright@1.63.0 && npx --prefix /tmp/pw playwright install chromium
+NODE_PATH=/tmp/pw/node_modules CYREVA_ALLOW_PRIVILEGED_DB=1 \
+  TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres pnpm --filter @cyreva/portal e2e
+```
+
+Not built: **real sign-in** (above), **notifications** of any kind (a
+manager learns of an alert, a waiting request or a reply only by opening
+the portal; nothing is sent by email, text message or push), the
+**technician console** (Cyreva's own staff still work through the API
+directly), dismissing or closing an alert, resolving a ticket, switching
+the AI operator off, the Microsoft 365 screens, sign-in for staff who are
+not managers, French, and any accessibility audit beyond the keyboard and
+structure tests in `apps/portal/e2e`. Dates are shown in the browser's
+time zone: the API does not yet say which time zone a clinic is in.
 
 ### Microsoft 365
 

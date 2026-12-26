@@ -22,20 +22,27 @@
 # overwritten, and the overwrite is still answered; then, with the kill switch
 # on, a third device's alert leads to no isolate.
 #
+# The manager portal (apps/portal) is built and started beside the API, and
+# shown to serve its page under its Content-Security-Policy, to pass a
+# manager's token on to GET /v1/me, to refuse a route that is not a
+# manager's, and to carry a manager's refusal of a waiting request.
+#
 # Needs: DATABASE_URL (privileged, pointing at an EMPTY database), jq, curl,
-# psql. Ports: SMOKE_API_PORT (default 18080), SMOKE_GATEWAY_PORT (18443).
+# psql. Ports: SMOKE_API_PORT (default 18080), SMOKE_GATEWAY_PORT (18443),
+# SMOKE_PORTAL_PORT (18081).
 set -euo pipefail
 : "${DATABASE_URL:?DATABASE_URL must point at an empty database}"
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 api_port=${SMOKE_API_PORT:-18080}
 gw_port=${SMOKE_GATEWAY_PORT:-18443}
+portal_port=${SMOKE_PORTAL_PORT:-18081}
 pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 fail() {
   echo "SMOKE FAILED: $*" >&2
-  for l in api gateway operator connector b c d; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
+  for l in api gateway portal operator connector b c d; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
   exit 1
 }
 expect() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok   $1"; }
@@ -53,6 +60,10 @@ go build -o "$work/agent" ./agent/cmd/cyreva-agent
 export CYREVA_ALLOW_PRIVILEGED_DB=1
 PORT=$api_port node --experimental-strip-types services/api/src/server.ts > "$work/api.log" 2>&1 & pids+=($!)
 GATEWAY_ADDR=127.0.0.1:$gw_port "$work/gateway" > "$work/gateway.log" 2>&1 & pids+=($!)
+# The manager portal: its client is compiled, then its server is started
+# against the API above. It holds no secret and no database connection.
+pnpm --filter @cyreva/portal build > "$work/portal-build.log" 2>&1 || fail "portal build: $(cat "$work/portal-build.log")"
+PORTAL_PORT=$portal_port PORTAL_API_URL=http://127.0.0.1:$api_port node --experimental-strip-types apps/portal/src/server/main.ts > "$work/portal.log" 2>&1 & pids+=($!)
 
 api=http://127.0.0.1:$api_port
 for _ in $(seq 1 50); do
@@ -61,6 +72,12 @@ for _ in $(seq 1 50); do
 done
 curl -fsS "$api/healthz" >/dev/null || fail "API did not start"
 curl -fsS "http://127.0.0.1:$gw_port/healthz" >/dev/null || fail "gateway did not start"
+portal=http://127.0.0.1:$portal_port
+for _ in $(seq 1 50); do
+  curl -fsS -o /dev/null "$portal/" 2>/dev/null && break
+  sleep 0.2
+done
+curl -fsS -o /dev/null "$portal/" || fail "portal did not start"
 
 call() { # token method path [json]
   curl -sS -X "$2" -H "authorization: Bearer $1" -H 'content-type: application/json' "$api/v1/clinics/$clinic$3" ${4:+-d "$4"}
@@ -70,6 +87,25 @@ agent() { "$work/agent" -gateway "http://127.0.0.1:$gw_port" -identity "$work/id
 
 expect "unauthenticated request is refused" \
   "$(curl -s -o /dev/null -w '%{http_code}' "$api/v1/clinics/$clinic/devices")" 401
+
+# The manager portal, by its real entry point.
+curl -sS -D "$work/portal.headers" -o "$work/portal.html" "$portal/"
+grep -qi "^content-security-policy: default-src 'none'; script-src 'self';.*frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'" "$work/portal.headers" \
+  || fail "the portal's page has no Content-Security-Policy: $(cat "$work/portal.headers")"
+grep -qi '^set-cookie:' "$work/portal.headers" && fail "the portal set a cookie"
+grep -q '<script type="module" src="/client/main.js">' "$work/portal.html" || fail "the portal's page does not load its client"
+echo "ok   the portal serves its page under its Content-Security-Policy, with no cookie"
+expect "the portal serves the built client" "$(curl -s -o /dev/null -w '%{http_code}' "$portal/client/main.js")" 200
+expect "the portal passes a manager's token on: GET /v1/me names the clinic" \
+  "$(curl -sS -H "authorization: Bearer $mgr" "$portal/v1/me" | jq -r '.kind + " " + .clinicId + " " + .clinic.name.text')" "manager $clinic $(sql "select name from clinics where id = '$clinic'")"
+expect "the portal does not pass on a route that is not a manager's screen (enrolment tokens)" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $mgr" -H 'content-type: application/json' "$portal/v1/clinics/$clinic/enrolment-tokens")" 404
+expect "the portal answers 401 itself when there is no token" \
+  "$(curl -s -o /dev/null -w '%{http_code}' "$portal/v1/clinics/$clinic/devices")" 401
+expect "the portal refuses a write that names another origin" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "authorization: Bearer $mgr" -H 'content-type: application/json' -H 'origin: http://evil.example' "$portal/v1/clinics/$clinic/ai-kill-switch" -d '{"on":true}')" 403
+expect "the portal reads the kill switch for the manager" \
+  "$(curl -sS -H "authorization: Bearer $mgr" "$portal/v1/clinics/$clinic/ai-kill-switch" | jq -c .)" '{"on":false,"platformOn":false}'
 
 token=$(call "$mgr" POST /enrolment-tokens | jq -r .token)
 agent -enrol-token "$token" > "$work/a1.log" || fail "agent enrolment: $(cat "$work/a1.log")"
@@ -108,6 +144,18 @@ wipe_id=$(jq -r .id <<<"$wipe")
 approval="{\"action\":\"device.wipe\",\"targetId\":\"$device\",\"params\":{}}"
 expect "the AI operator cannot approve a wipe" \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $ai" -H 'content-type: application/json' "$api/v1/clinics/$clinic/actions/$wipe_id/approve" -d "$approval")" 403
+
+# A second wipe is refused by the manager, through the portal: it is closed
+# as declined, names its target, and no command is ever made for it.
+wipe2_id=$(call "$tech" POST /actions "{\"action\":\"device.wipe\",\"targetId\":\"$device\",\"params\":{\"reason\":\"smoke\"}}" | jq -r .id)
+expect "the manager's list of waiting requests names the target (through the portal)" \
+  "$(curl -sS -H "authorization: Bearer $mgr" "$portal/v1/clinics/$clinic/actions?status=pending_approval" | jq -r "[.actions[] | select(.id == \"$wipe2_id\") | .target.kind + \" \" + (.target.name.untrusted | tostring)] | join(\",\")")" "device true"
+expect "a refusal that does not echo the stored request is not accepted" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $mgr" -H 'content-type: application/json' "$portal/v1/clinics/$clinic/actions/$wipe2_id/decline" -d "$approval")" 409
+expect "the manager refuses the second wipe through the portal" \
+  "$(curl -sS -X POST -H "authorization: Bearer $mgr" -H 'content-type: application/json' "$portal/v1/clinics/$clinic/actions/$wipe2_id/decline" -d "{\"action\":\"device.wipe\",\"targetId\":\"$device\",\"params\":{\"reason\":\"smoke\"}}" | jq -r .status)" declined
+expect "a declined request cannot be approved, and has no command" \
+  "$(status "$mgr" POST "/actions/$wipe2_id/approve" "{\"action\":\"device.wipe\",\"targetId\":\"$device\",\"params\":{\"reason\":\"smoke\"}}") $(sql "select count(*) from commands where action_request_id = '$wipe2_id'")" "409 0"
 
 sleep 6 # default minimum check-in interval is 5 seconds
 agent > "$work/a2.log" || fail "check-in: $(cat "$work/a2.log")"
@@ -151,6 +199,20 @@ expect "isolate in observe mode ends simulated" "$(result "$isolate_id" resultSt
 expect "isolate result says nothing was changed" "$(result_text "$isolate_id")" "observe mode: nothing was changed"
 expect "wipe is refused by the agent" "$(result "$wipe_id" resultStatus)" refused
 expect "wipe refusal says why" "$(result_text "$wipe_id")" "not supported by this agent version"
+expect "the list said so beforehand: a wipe goes to the agent, which does not carry one out in this version" \
+  "$(call "$mgr" GET "/actions?status=decided" | jq -r --arg id "$wipe_id" '.actions[] | select(.id == $id) | [.decision, .executor, (.executable | tostring), (.supported | tostring)] | join(" ")')" \
+  "approved agent true false"
+
+# An action nothing can carry out. A report to the regulator still waits for
+# the manager; the approval is recorded, and no command is queued for a
+# "device" that is the clinic: the request is approved_not_run, not dispatched.
+notify=$(call "$tech" POST /actions "{\"action\":\"breach.notify_regulator\",\"targetId\":\"$clinic\"}")
+expect "a report to the regulator waits for the manager and is marked as having no executor" \
+  "$(jq -r '.status + " " + (.executable | tostring)' <<<"$notify")" "pending_approval false"
+notify_id=$(jq -r .id <<<"$notify")
+expect "the manager's approval of it is recorded, and nothing is sent anywhere" \
+  "$(curl -sS -X POST -H "authorization: Bearer $mgr" -H 'content-type: application/json' "$portal/v1/clinics/$clinic/actions/$notify_id/approve" -d "{\"action\":\"breach.notify_regulator\",\"targetId\":\"$clinic\",\"params\":{}}" | jq -r '.status + " " + (.executable | tostring)') $(sql "select (select count(*) from action_approvals where action_request_id = '$notify_id') || ' ' || (select count(*) from commands where action_request_id = '$notify_id')")" \
+  "approved_not_run false 1 0"
 
 # A support ticket, opened on the clinic computer with the device's key. Both
 # texts go in on standard input, so they are not in the process list.

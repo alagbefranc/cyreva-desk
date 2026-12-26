@@ -109,15 +109,17 @@ describe("upgrading a database written by the previous release", () => {
     const applied = await migrate(db);
     expect(applied.slice(0, 2)).toEqual(["0003_hardening.sql", "0004_role_membership.sql"]);
     expect(applied).toContain("0005_retest_fixes.sql");
-    expect(applied.slice(-6)).toEqual([
+    expect(applied.slice(-8)).toEqual([
       "0006_command_results.sql",
       "0007_m365.sql",
       "0008_tickets.sql",
       "0009_alerts.sql",
       "0010_account_alerts.sql",
       "0011_operator.sql",
+      "0012_action_declines.sql",
+      "0013_portal_followups.sql",
     ]);
-    // Nothing is left to apply, and nothing after 0011 exists.
+    // Nothing is left to apply, and nothing after 0013 exists.
     expect(await migrate(db)).toEqual([]);
   });
 
@@ -206,6 +208,7 @@ describe("tenant-scoped references", () => {
   // from "does not exist".
   it.each([
     ["action_approvals", "insert into action_approvals (action_request_id, clinic_id, approver_id) values ($2, $1, 'x')", () => ids.reqB],
+    ["action_declines", "insert into action_declines (action_request_id, clinic_id, declined_by) values ($2, $1, 'x')", () => ids.reqB],
     [
       "commands",
       `insert into commands (clinic_id, action_request_id, target_kind, target_id, action)

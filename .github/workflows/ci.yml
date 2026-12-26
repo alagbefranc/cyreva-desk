@@ -78,3 +78,51 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: End-to-end smoke test with the real entry points
         run: scripts/smoke.sh
+  # The manager portal, end to end: a real API process on its own database,
+  # the real portal server, and Chromium. Runs beside the other jobs.
+  portal-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      CYREVA_ALLOW_PRIVILEGED_DB: "1"
+      # Playwright is not a dependency of the workspace (docs/adr/0012): it is
+      # installed for this job only, at this version, beside the checkout.
+      PLAYWRIGHT_VERSION: "1.63.0"
+      PORTAL_E2E_LOG_DIR: ${{ runner.temp }}/portal-e2e-logs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Playwright for this job only
+        run: |
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-audit --no-fund "playwright@$PLAYWRIGHT_VERSION"
+          echo "NODE_PATH=$RUNNER_TEMP/playwright/node_modules" >> "$GITHUB_ENV"
+          mkdir -p "$PORTAL_E2E_LOG_DIR"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ env.PLAYWRIGHT_VERSION }}
+      - name: Install Chromium and what it needs
+        run: node "$RUNNER_TEMP/playwright/node_modules/playwright/cli.js" install --with-deps chromium
+      - name: Portal end-to-end tests
+        run: pnpm --filter @cyreva/portal e2e
+      - name: Keep the API's and the portal's logs when a test fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: portal-e2e-logs
+          path: ${{ runner.temp }}/portal-e2e-logs
+          if-no-files-found: ignore

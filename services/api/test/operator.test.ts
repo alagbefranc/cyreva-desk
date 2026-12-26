@@ -464,6 +464,46 @@ describe("what the AI operator's token cannot do at all", () => {
     expect(await count(w, "clinic_autonomy where clinic_id = $1", [c.id])).toBe(0);
   });
 
+  it("read a person's name, a computer's name or the clinic's name from the list of action requests", async () => {
+    const c = await mkClinic(w, { devices: ["RECEPTION-OLD"] });
+    const dev = c.devices[0]!;
+    const priya = await one(w, "insert into users (clinic_id, email, display_name, role) values ($1, $2, 'Priya Nair', 'staff') returning id", [
+      c.id,
+      `priya-${randomUUID()}@clinic.test`,
+    ]);
+    await w.pool.query("update clinics set name = 'Riverbend Family Clinic' where id = $1", [c.id]);
+    const made: Record<string, string> = {};
+    for (const [action, targetId] of [
+      ["account.delete", priya],
+      ["data.delete", c.id],
+      ["device.wipe", dev],
+    ] as const) {
+      const r = await act(c, { action, targetId, params: {} }, w.t.tech);
+      expect(r.json().status, action).toBe("pending_approval");
+      made[action] = r.json().id;
+    }
+    type Listed = { id: string; target: { kind: string | null; name: null | { untrusted: boolean; text: string } }; target_id: string };
+    const list = async (token: string) => {
+      const r = await api(w, token, "GET", `${c.id}/actions?status=pending_approval`);
+      expect(r.statusCode).toBe(200);
+      return { body: r.body, by: (action: string) => (r.json().actions as Listed[]).find((x) => x.id === made[action])! };
+    };
+    // The operator sees the requests, what kind of thing each is about and its id, and no name.
+    const ai = await list(w.t.ai);
+    expect(ai.by("account.delete").target).toEqual({ kind: "account", name: null });
+    expect(ai.by("data.delete").target).toEqual({ kind: "clinic", name: null });
+    expect(ai.by("device.wipe").target).toEqual({ kind: "device", name: null });
+    expect(ai.by("account.delete").target_id).toBe(priya);
+    expect(ai.body).not.toMatch(/Priya|Nair|Riverbend|RECEPTION-OLD/);
+    // The people who decide, and the technician, are told what each request is about.
+    for (const token of [c.manager, w.t.tech]) {
+      const seen = await list(token);
+      expect(seen.by("account.delete").target).toEqual({ kind: "account", name: { untrusted: true, text: "Priya Nair" } });
+      expect(seen.by("data.delete").target).toEqual({ kind: "clinic", name: { untrusted: true, text: "Riverbend Family Clinic" } });
+      expect(seen.by("device.wipe").target).toEqual({ kind: "device", name: { untrusted: true, text: "RECEPTION-OLD" } });
+    }
+  });
+
   it("the work list and the task routes are the operator's alone", async () => {
     const c = await mkClinic(w, {});
     await decoyAlert(w, c.devices[0]!, "medium");

@@ -1,0 +1,211 @@
+/* Cyreva Desk manager portal. One stylesheet, no images or fonts from elsewhere.
+   Text contrast is at least 4.5:1 on its background; state is never shown by
+   colour alone (every state has words and a shape). */
+:root {
+  --ink: #16212b;
+  --muted: #4a5a68;
+  --line: #c5cfd8;
+  --bg: #f3f5f7;
+  --card: #ffffff;
+  --brand: #0b4f6c;
+  --brand-ink: #ffffff;
+  --focus: #b3470a;
+  --danger: #a11a1a;
+  --danger-bg: #fdeeee;
+  --warn-bg: #fff4d6;
+  --warn-line: #8a5a00;
+  --ok-bg: #e7f5ec;
+  --ok-line: #1c6b3a;
+  --ai-bg: #f1edfb;
+  --ai-line: #4b2e9c;
+}
+* { box-sizing: border-box; }
+html { font-size: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+h1 { font-size: 1.7rem; line-height: 1.2; margin: 0 0 0.75rem; }
+h2 { font-size: 1.25rem; line-height: 1.3; margin: 0 0 0.5rem; }
+h3 { font-size: 1.05rem; margin: 1rem 0 0.35rem; }
+h3.small { font-size: 1rem; }
+p { margin: 0 0 0.75rem; }
+ul, ol { margin: 0 0 0.75rem; padding-left: 1.25rem; }
+h1:focus { outline: none; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+h3:focus-visible { outline: 3px solid var(--focus); }
+
+.visually-hidden {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0;
+}
+.skip { position: absolute; left: -999px; top: 0; background: var(--card); color: var(--brand); padding: 0.75rem 1rem; z-index: 10; }
+.skip:focus { left: 0.5rem; top: 0.5rem; }
+
+/* Text from a device, a directory, a person or a model: plain text, long words wrapped. A name, an id or a
+   reported value is one line (the client collapses its white space too). Only the body of a message and what
+   a model wrote keep their own line breaks. */
+.untrusted { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+.untrusted.block { white-space: pre-wrap; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92rem; }
+
+button, input, select, textarea { font: inherit; color: inherit; }
+button {
+  min-height: 44px; min-width: 44px; padding: 0.5rem 1rem; border: 2px solid var(--brand);
+  border-radius: 6px; background: var(--card); color: var(--brand); font-weight: 600; cursor: pointer;
+}
+button:hover { background: #e6eff3; }
+button.primary { background: var(--brand); color: var(--brand-ink); }
+button.primary:hover { background: #083c52; }
+button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+button.danger:hover { background: #7f1212; }
+button.quiet { border-color: var(--line); color: var(--ink); font-weight: 500; }
+button.big { font-size: 1.1rem; padding: 0.85rem 1.4rem; }
+button:disabled, button[aria-disabled="true"] { opacity: 0.6; cursor: default; }
+.busy-line { margin: 0.75rem 0 0; font-weight: 600; color: var(--muted); }
+.busy-line::before { content: "… "; }
+input[type="text"], input[type="password"], select, textarea {
+  width: 100%; min-height: 44px; padding: 0.5rem 0.65rem; border: 2px solid #6b7a88; border-radius: 6px; background: #fff;
+}
+input[type="checkbox"] { width: 1.5rem; height: 1.5rem; margin: 0 0.6rem 0 0; flex: none; }
+textarea { resize: vertical; }
+label { display: block; font-weight: 600; margin-bottom: 0.3rem; }
+.field { margin-bottom: 1rem; }
+.hint, .meta, .updated { color: var(--muted); font-size: 0.95rem; }
+.lead { color: var(--muted); max-width: 46rem; }
+
+.top {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; padding: 0.6rem 1rem;
+  background: var(--brand); color: var(--brand-ink);
+}
+.top p { margin: 0; }
+.top .brand { font-weight: 700; font-size: 1.1rem; }
+.top .clinic { flex: 1 1 12rem; min-width: 0; font-weight: 600; }
+.top button { border-color: #fff; background: transparent; color: #fff; }
+.top button:hover { background: #083c52; }
+.top :focus-visible { outline-color: #ffd28a; }
+.tag { display: inline-block; padding: 0.1rem 0.55rem; border: 1px solid var(--warn-line); border-radius: 999px; background: var(--warn-bg); color: #5a3a00; font-size: 0.85rem; font-weight: 600; margin-left: 0.5rem; }
+.top .tag, h2 .tag { margin-left: 0; }
+
+.layout { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1.5rem; max-width: 78rem; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
+nav ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+.nav-item { width: 100%; display: flex; justify-content: space-between; gap: 0.5rem; text-align: left; border-color: transparent; background: transparent; color: var(--ink); font-weight: 500; }
+.nav-item:hover { background: #e2e8ed; }
+.nav-item[aria-current="page"] { background: var(--card); border-color: var(--brand); border-left-width: 6px; color: var(--brand); font-weight: 700; }
+.count { font-variant-numeric: tabular-nums; }
+main { min-width: 0; }
+.signin-page { max-width: 34rem; margin: 0 auto; padding: 2rem 1rem 3rem; }
+
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.1rem; margin: 0 0 1rem; }
+.card.approval { border: 2px solid var(--danger); }
+.section-title { margin-top: 1.75rem; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin: 0 0 0.75rem; }
+.toolbar .updated { margin: 0; }
+.buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; justify-content: flex-end; margin-top: 0.75rem; }
+.buttons.start { justify-content: flex-start; }
+.empty { padding: 1rem; background: var(--card); border: 1px dashed var(--line); border-radius: 8px; }
+.loading { color: var(--muted); }
+
+.notice { padding: 0.65rem 0.85rem; border-left: 6px solid var(--muted); background: #eef1f4; border-radius: 4px; }
+.notice.error { border-color: var(--danger); background: var(--danger-bg); }
+.notice.warn { border-color: var(--warn-line); background: var(--warn-bg); }
+.notice.ok { border-color: var(--ok-line); background: var(--ok-bg); }
+.notice p:last-of-type { margin-bottom: 0.5rem; }
+.notice.error::before { content: "Problem: "; font-weight: 700; }
+.notice.warn::before { content: "Note: "; font-weight: 700; }
+.notice.ok::before { content: "Done: "; font-weight: 700; }
+
+dl.facts { margin: 0 0 0.75rem; }
+dl.facts .fact { display: grid; grid-template-columns: minmax(8rem, 14rem) minmax(0, 1fr); gap: 0.25rem 1rem; padding: 0.35rem 0; border-top: 1px solid #e4e9ee; }
+dl.facts .fact:first-child { border-top: 0; }
+dl.facts dt { font-weight: 600; color: var(--muted); }
+dl.facts dd { margin: 0; min-width: 0; }
+dl.facts.small { font-size: 0.95rem; }
+ul.params, ul.entries { list-style: none; padding: 0; margin: 0; }
+ul.params li, ul.entries li { padding: 0.15rem 0; }
+.echo-action { font-size: 1.15rem; }
+.consequence { font-weight: 600; color: var(--danger); }
+/* Nothing will happen: said plainly, and not in the colour of a warning about what will. */
+.consequence.none { color: var(--ink); border-left: 6px solid var(--muted); background: #eef1f4; padding: 0.65rem 0.85rem; border-radius: 4px; }
+.notice.more button { margin-top: 0.25rem; }
+/* Automatic actions are stopped: on every screen, under the header. */
+.banner { margin: 0; padding: 0.7rem 1rem; font-weight: 700; }
+.banner.stopped { color: #8f1010; background: var(--danger-bg); border-bottom: 2px solid #8f1010; }
+.banner.stopped::before { content: "Stopped: "; }
+[hidden] { display: none !important; }
+
+table.list { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+table.list th, table.list td { text-align: left; vertical-align: top; padding: 0.6rem 0.7rem; border-top: 1px solid #e4e9ee; }
+table.list thead th { border-top: 0; color: var(--muted); font-size: 0.95rem; }
+table.list tbody th { font-weight: 600; }
+details summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; }
+
+/* Shapes that go with the words: severity, network state, the switch. */
+.shape { display: inline-block; width: 0.8em; height: 0.8em; margin-right: 0.4em; vertical-align: baseline; background: currentColor; }
+.sev, .net, .switch-state { font-weight: 700; white-space: nowrap; }
+.net { white-space: normal; }
+.sev-critical { color: #8f1010; }
+.sev-critical .shape { clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.sev-high { color: #8a3b00; }
+.sev-high .shape { transform: rotate(45deg) scale(0.8); }
+.sev-medium { color: #5c4a00; }
+.sev-medium .shape { border-radius: 0; }
+.sev-low { color: #2f4a5e; }
+.sev-low .shape { border-radius: 50%; }
+/* "Not cut off by Cyreva Desk" is not an all-clear: plain ink and a hollow ring, never green. */
+.net-plain { color: var(--ink); font-weight: 500; }
+.net-plain .shape { border-radius: 50%; background: transparent; border: 2px solid currentColor; }
+/* A computer nobody has heard from. */
+.seen-silent { color: #8a3b00; font-weight: 700; }
+.seen-silent .shape { clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.seen-when { color: var(--muted); font-weight: 400; }
+.net-cut { color: #8f1010; }
+.net-cut .shape { clip-path: polygon(15% 0, 50% 35%, 85% 0, 100% 15%, 65% 50%, 100% 85%, 85% 100%, 50% 65%, 15% 100%, 0 85%, 35% 50%, 0 15%); }
+.switch-state { font-size: 1.4rem; padding: 0.75rem 1rem; border-radius: 8px; border: 2px solid; white-space: normal; }
+.switch-state.stopped { color: #8f1010; background: var(--danger-bg); }
+.switch-state.stopped .shape { border-radius: 2px; }
+.switch-state.allowed { color: #1c5e34; background: var(--ok-bg); }
+.switch-state.allowed .shape { clip-path: polygon(0 0, 100% 50%, 0 100%); }
+
+.ai-block { border: 2px solid var(--ai-line); border-radius: 8px; background: var(--ai-bg); padding: 0.75rem 0.9rem; margin: 0.5rem 0 0.75rem; }
+.ai-label { font-weight: 700; color: #3a2280; margin-bottom: 0.5rem; }
+.ai-label::before { content: "AI "; display: inline-block; padding: 0 0.4rem; margin-right: 0.5rem; border-radius: 4px; background: var(--ai-line); color: #fff; font-size: 0.85rem; }
+ol.thread { list-style: none; padding: 0; }
+.message { border-top: 1px solid #e4e9ee; padding: 0.75rem 0; }
+.message-body { margin: 0; }
+.tick { display: flex; align-items: center; margin: 1rem 0; font-weight: 600; }
+.tick label { margin: 0; }
+.dev-note ul { margin-bottom: 0; }
+
+dialog.confirm { width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow: auto; border: 2px solid var(--ink); border-radius: 10px; padding: 1.25rem; color: var(--ink); }
+dialog.confirm::backdrop { background: rgba(10, 20, 30, 0.6); }
+.dialog-buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; justify-content: space-between; margin-top: 1rem; }
+
+@media (max-width: 52rem) {
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+  nav ul { flex-direction: row; flex-wrap: wrap; }
+  nav li { flex: 1 1 9rem; }
+  .nav-item[aria-current="page"] { border-left-width: 2px; border-bottom-width: 6px; }
+  dl.facts .fact { grid-template-columns: minmax(0, 1fr); }
+  /* A table becomes a stack of rows: nothing scrolls sideways at 320 px. */
+  table.list, table.list tbody, table.list tr, table.list th, table.list td { display: block; width: 100%; }
+  table.list thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  table.list tr { border-top: 2px solid var(--line); padding: 0.4rem 0; }
+  table.list th, table.list td { border-top: 0; padding: 0.25rem 0.7rem; }
+  /* Stacked, a cell no longer sits under its column's heading: each says what it is. */
+  table.list tbody [data-label]::before { content: attr(data-label) ": "; font-weight: 600; color: var(--muted); }
+  table.list tbody td[data-label] details { display: inline-block; vertical-align: top; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* A computer's own report sits in the last column: one fact under another, never letter by letter. */
+table.list td details { min-width: 14rem; }
+table.list td details dl.facts .fact { grid-template-columns: minmax(0, 1fr); gap: 0; }
+@media (min-width: 52.01rem) {
+  table.list tbody th[scope="row"] { min-width: 10rem; }
+}
+.field .hint { margin-top: 0.6rem; }

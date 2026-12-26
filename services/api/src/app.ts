@@ -25,6 +25,7 @@ import {
   type AlertResponder,
   type ResponderOptions,
 } from "./alerts.ts";
+import { executorOf, isExecutable, isSupported } from "./executors.ts";
 import { registerM365Routes, type M365Options } from "./m365.ts";
 import {
   OPERATOR_TEXT_LIMITS,
@@ -68,12 +69,32 @@ export type RequestedAction =
       targetId: string;
       decision: Decision;
       status: "dispatched" | "pending_approval" | "not_run";
+      /** Whether a command for the action has anywhere to go (executors.ts). */
+      executable: boolean;
       confirmBy: Date | null;
     };
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ENROLMENT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/** Every status of an action request (migrations 0006, 0012 and 0013). */
+const ACTION_STATUSES = [
+  "dispatched",
+  "pending_approval",
+  "not_run",
+  "cancelled",
+  "completed",
+  "failed",
+  "declined",
+  "approved_not_run",
+] as const;
+/**
+ * What GET /actions takes as `status`: one status, or "decided" for every
+ * request that needed a manager's decision and is no longer waiting for it
+ * (approved, declined, and whatever became of an approved one).
+ */
+const ACTION_STATUS_FILTERS = [...ACTION_STATUSES, "decided"] as const;
+const LIST_MAX = 100;
 
 /** Text Postgres can store and a person can read: no control characters, valid Unicode. */
 function cleanText(s: string): boolean {
@@ -516,6 +537,14 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
 
   app.get("/healthz", { config: { public: true } }, async (_req, reply) => reply.status(204).send());
 
+  // Nothing this API answers belongs in a browser's or a proxy's cache. A
+  // route that sets its own cache-control keeps it. No CORS header is ever
+  // set: a browser reaches the API only through a same-origin server (the
+  // manager portal, ADR 0012).
+  app.addHook("onSend", async (_req, reply) => {
+    if (!reply.hasHeader("cache-control")) void reply.header("cache-control", "no-store");
+  });
+
   app.decorateRequest("principal", null as unknown as Principal);
 
   app.addHook("onRequest", async (req) => {
@@ -768,7 +797,13 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       requesterId: who.id,
     };
     const decision = evaluate(request, ctx);
-    const status = statusFor(decision);
+    // The decision stands as the engine made it and is stored as made. What
+    // follows from "run it" depends on whether a command has anywhere to go:
+    // for an action with no executor none is queued, and the request is
+    // 'not_run', not 'dispatched' (executors.ts).
+    const executable = isExecutable(want.action);
+    const decided = statusFor(decision);
+    const status = decided === "dispatched" && !executable ? "not_run" : decided;
     const confirmBy = decision.outcome === "execute_pending_confirmation" ? decision.confirmBy : null;
 
     const inserted = await c.query<{ id: string }>(
@@ -798,13 +833,54 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       params: want.params,
       outcome: decision.outcome,
       reason: decision.reason,
+      ...(decided === "dispatched" && !executable ? { executable: false, command_queued: false } : {}),
       ...also,
     });
     if (status === "dispatched" && isActionType(want.action)) {
       await queueCommand(c, clinic.id, id, want.action, targetId, want.params, ctx.stamp);
     }
-    return { found: true, id, targetId, decision, status, confirmBy };
+    return { found: true, id, targetId, decision, status, executable, confirmBy };
   }
+
+  // Who is calling ------------------------------------------------------------
+  // What a token is: its kind, and for a manager's token the clinic and the
+  // user it is tied to. There is no other way to learn the clinic id from a
+  // token. The clinic's name and the user's display name were typed by a
+  // person, so they are marked like every other such text. A provider-side
+  // token (technician, AI operator) has no clinic and no user row.
+  app.get("/v1/me", async (req, reply) => {
+    const p = req.principal;
+    const who = { kind: p.kind, principalId: p.id, clinicId: p.clinicId, providerId: p.providerId };
+    const clinicId = p.clinicId;
+    if (!clinicId) return reply.send({ ...who, clinic: null, user: null });
+    const out = await clinicTurn(clinicId.toLowerCase(), async () => {
+      const { client, done } = await checkout(pool);
+      try {
+        // Scoped to the token's own clinic, like every clinic route.
+        return await withScope(client, { clinicId }, async (c) => {
+          await c.query(`set local lock_timeout = '${lockTimeoutMs}ms'`);
+          await c.query(`set local statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`);
+          const clinic = (await c.query<{ id: string; name: string }>("select id, name from clinics where id = $1", [clinicId]))
+            .rows[0];
+          const user = UUID.test(p.id)
+            ? (
+                await c.query<{ display_name: string; role: string; status: string }>(
+                  "select display_name, role, status from users where id = $1 and clinic_id = $2",
+                  [p.id, clinicId],
+                )
+              ).rows[0]
+            : undefined;
+          return {
+            clinic: clinic ? { id: clinic.id, name: untrustedText(clinic.name) } : null,
+            user: user ? { displayName: untrustedText(user.display_name), role: user.role, status: user.status } : null,
+          };
+        });
+      } finally {
+        done();
+      }
+    });
+    return reply.send({ ...who, ...out });
+  });
 
   // Request an action ---------------------------------------------------------
 
@@ -865,6 +941,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
             id: r.id,
             outcome: r.decision.outcome,
             status: r.status,
+            executable: r.executable,
             reason: r.decision.reason,
             tier: "tier" in r.decision ? r.decision.tier : null,
             confirmBy: r.confirmBy,
@@ -961,51 +1038,234 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
           "insert into action_approvals (action_request_id, clinic_id, approver_id) values ($1, $2, $3)",
           [actionId, clinic.id, p.id],
         );
-        await c.query("update action_requests set status = 'dispatched' where id = $1", [actionId]);
-        await queueCommand(c, clinic.id, actionId, row.action, row.target_id, row.params, ctx.stamp);
+        // The approval is recorded either way. A command is queued only if
+        // the action has an executor (executors.ts). A wipe goes to the
+        // device's agent, as before. A report to the regulator, a deletion
+        // of the clinic's data or of an account has nothing to go to: the
+        // approval records the manager's decision and nothing else,
+        // 'approved_not_run', no command, and the audit entry says so.
+        const executable = isExecutable(row.action);
+        const status = executable ? "dispatched" : "approved_not_run";
+        await c.query("update action_requests set status = $2 where id = $1", [actionId, status]);
+        if (executable) {
+          await queueCommand(c, clinic.id, actionId, row.action, row.target_id, row.params, ctx.stamp);
+        }
         await audit(c, clinic.id, actorOf(p), "action.approved", {
           request_id: actionId,
           action: row.action,
           target_id: row.target_id,
           params: row.params,
+          executable,
+          command_queued: executable,
         });
-        return { status: 200, body: { id: actionId, status: "dispatched" } };
+        return { status: 200, body: { id: actionId, status, executable } };
       });
       return reply.status(out.status).send(out.body);
     },
   );
 
-  app.get("/v1/clinics/:clinicId/actions", async (req, reply) => {
-    const out = await inClinic(req, async (c, clinic) => {
-      // The command columns are null for a request that queued no command,
-      // and the result columns until the device has reported one.
-      const r = await c.query(
-        `select ar.id, ar.action, ar.target_id, ar.params, ar.requested_by, ar.requester_id, ar.outcome,
-                ar.status, ar.reason, ar.confirm_by, ar.created_at,
-                cmd.status as "commandStatus", cmd.result_status as "resultStatus",
-                cmd.result_detail as "resultDetail", cmd.result_at as "resultAt"
-         from action_requests ar
-         left join lateral (
-           select c.status, c.result_status, c.result_detail, c.result_at from commands c
-           where c.action_request_id = ar.id and c.clinic_id = ar.clinic_id
-           order by c.created_at, c.id limit 1) cmd on true
-         where ar.clinic_id = $1 order by ar.created_at desc limit 100`,
-        [clinic.id],
-      );
-      // resultDetail is text the device wrote about its command: marked, so
-      // that a reader (the AI operator among them) takes it as data.
-      return {
-        status: 200,
+  // Decline a request that waits for approval -------------------------------------
+  // The manager's "no". Like an approval it is a decision: the same locks in
+  // the same order (ADR 0008), the same echo of what the manager was shown,
+  // and the users table has the final word on who is deciding. Unlike an
+  // approval the policy engine is not asked: declining runs nothing. A
+  // manager may decline their own request, which withdraws it.
+  app.post(
+    "/v1/clinics/:clinicId/actions/:actionId/decline",
+    {
+      schema: {
         body: {
-          actions: r.rows.map((row: { resultDetail: string | null }) => ({
-            ...row,
-            resultDetail: untrustedText(row.resultDetail),
-          })),
+          type: "object",
+          required: ["action", "targetId", "params"],
+          additionalProperties: false,
+          properties: {
+            action: { type: "string", maxLength: 64 },
+            targetId: { type: "string", maxLength: 512 },
+            params: { type: "object", maxProperties: 16, additionalProperties: { type: "string", maxLength: 256 } },
+          },
         },
-      };
-    });
-    return reply.status(out.status).send(out.body);
-  });
+      },
+    },
+    async (req, reply) => {
+      requireKind(req, "manager");
+      const p = req.principal;
+      const seen = req.body as { action: string; targetId: string; params: Record<string, string> };
+      const { actionId } = req.params as { actionId: string };
+      if (!UUID.test(actionId)) throw httpError(404, "action not found");
+      const out = await decide(req, async (c, clinic) => {
+        const r = await c.query<{ action: string; target_id: string; status: string; params: Record<string, string> }>(
+          `select action, target_id, status, params
+           from action_requests where id = $1 and clinic_id = $2 for update`,
+          [actionId, clinic.id],
+        );
+        const row = r.rows[0];
+        if (!row) return { status: 404, body: { error: "action not found" } };
+        if (row.status !== "pending_approval") {
+          return { status: 409, body: { error: "action is not waiting for approval" } };
+        }
+        // The same audit event as a failed approval: an attempt to decide
+        // that did not match what is stored, or by someone who may not.
+        const refuse = async (reason: string): Promise<Reply> => {
+          await audit(c, clinic.id, actorOf(p), "action.approval_refused", { request_id: actionId, reason, decision: "decline" });
+          return { status: 409, body: { error: reason } };
+        };
+        if (seen.action !== row.action || seen.targetId !== row.target_id || !sameParams(seen.params, row.params)) {
+          return refuse("approval does not match the stored request");
+        }
+        const u = await c.query<{ role: "manager" | "staff"; status: string }>(
+          "select role, status from users where id = $1 and clinic_id = $2 for share",
+          [p.id, clinic.id],
+        );
+        const decider = u.rows[0];
+        if (!decider || decider.status !== "active") {
+          return refuse("approver is not an active user of this clinic");
+        }
+        if (decider.role !== "manager") return refuse("approver is not a manager of this clinic");
+        await c.query("insert into action_declines (action_request_id, clinic_id, declined_by) values ($1, $2, $3)", [
+          actionId,
+          clinic.id,
+          p.id,
+        ]);
+        await c.query("update action_requests set status = 'declined' where id = $1", [actionId]);
+        await audit(c, clinic.id, actorOf(p), "action.declined", {
+          request_id: actionId,
+          action: row.action,
+          target_id: row.target_id,
+          params: row.params,
+        });
+        return { status: 200, body: { id: actionId, status: "declined" } };
+      });
+      return reply.status(out.status).send(out.body);
+    },
+  );
+
+  // Newest first (by when asked; `status=decided` by when decided), a page at a time: `limit` (1 to 100, 100 when absent) and
+  // `after`, the id of the last request of the page before. `status` is one
+  // status or "decided". The answer says how many requests match in all
+  // (`total`), whether any follow this page (`hasMore`) and what to send as
+  // `after` to get them (`nextAfter`), so that no waiting request is out of
+  // reach however many there are.
+  app.get(
+    "/v1/clinics/:clinicId/actions",
+    {
+      schema: {
+        querystring: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            status: { type: "string", enum: ACTION_STATUS_FILTERS },
+            limit: { type: "string", pattern: "^[0-9]{1,3}$" },
+            after: { type: "string", maxLength: 36 },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      const { status, limit: rawLimit, after } = req.query as { status?: string; limit?: string; after?: string };
+      if (after !== undefined && !UUID.test(after)) throw httpError(400, "after must be an action request id");
+      const limit = Math.min(Math.max(Number(rawLimit ?? LIST_MAX), 1), LIST_MAX);
+      // A name is what a person typed (a staff member's display name, the
+      // clinic's name) or what a device called itself. The people who decide
+      // and the technician get it. The AI operator does not: it learns a
+      // name only inside the alert it works on (ADR 0011).
+      const named = req.principal.kind === "manager" || req.principal.kind === "technician";
+      const out = await inClinic(req, async (c, clinic) => {
+        const filter = `ar.clinic_id = $1 and case when $2::text is null then true
+                          when $2 = 'decided' then ar.outcome = 'require_approval' and ar.status <> 'pending_approval'
+                          else ar.status = $2 end`;
+        // Decided requests are listed by when they were decided, so that the
+        // one a manager has just decided is first whenever it was asked. A
+        // request closed with no decision of a person's (withdrawn by the
+        // kill switch) is placed by when it was asked. Every other list is by
+        // when the request was asked.
+        const sortKey = (t: string): string =>
+          status === "decided"
+            ? `coalesce((select a.approved_at from action_approvals a where a.action_request_id = ${t}.id and a.clinic_id = ${t}.clinic_id),
+                        (select n.created_at from action_declines n where n.action_request_id = ${t}.id and n.clinic_id = ${t}.clinic_id),
+                        ${t}.created_at)`
+            : `${t}.created_at`;
+        if (after !== undefined) {
+          const known = await c.query("select 1 from action_requests where id = $1 and clinic_id = $2", [after, clinic.id]);
+          if (known.rowCount === 0) return { status: 400, body: { error: "after is not an action request of this clinic" } };
+        }
+        const total = (
+          await c.query<{ n: number }>(`select count(*)::int as n from action_requests ar where ${filter}`, [
+            clinic.id,
+            status ?? null,
+          ])
+        ).rows[0]!.n;
+        // The command columns are null for a request that queued no command,
+        // and the result columns until the device has reported one. The page
+        // starts after the cursor's own row, compared inside the database:
+        // its time has more digits than a client could send back.
+        const r = await c.query<{
+          id: string;
+          action: string;
+          resultDetail: string | null;
+          device_name: string | null;
+          user_name: string | null;
+          clinic_name: string;
+        }>(
+          `select ar.id, ar.action, ar.target_id, ar.params, ar.requested_by, ar.requester_id, ar.outcome,
+                  ar.status, ar.reason, ar.confirm_by, ar.created_at,
+                  cmd.status as "commandStatus", cmd.result_status as "resultStatus",
+                  cmd.result_detail as "resultDetail", cmd.result_at as "resultAt",
+                  case when ap.action_request_id is not null then 'approved'
+                       when dc.action_request_id is not null then 'declined' end as decision,
+                  coalesce(ap.approved_at, dc.created_at) as "decidedAt",
+                  d.hostname as device_name, u.display_name as user_name, k.name as clinic_name
+           from action_requests ar
+           join clinics k on k.id = ar.clinic_id
+           left join devices d on d.clinic_id = ar.clinic_id and d.id::text = ar.target_id
+           left join users u on u.clinic_id = ar.clinic_id and u.id::text = ar.target_id
+           left join action_approvals ap on ap.action_request_id = ar.id and ap.clinic_id = ar.clinic_id
+           left join action_declines dc on dc.action_request_id = ar.id and dc.clinic_id = ar.clinic_id
+           left join lateral (
+             select c.status, c.result_status, c.result_detail, c.result_at from commands c
+             where c.action_request_id = ar.id and c.clinic_id = ar.clinic_id
+             order by c.created_at, c.id limit 1) cmd on true
+           where ${filter}
+             and ($3::uuid is null or (${sortKey("ar")}, ar.id) <
+                    (select ${sortKey("x")}, x.id from action_requests x where x.id = $3 and x.clinic_id = $1))
+           order by ${sortKey("ar")} desc, ar.id desc limit $4`,
+          [clinic.id, status ?? null, after ?? null, limit + 1],
+        );
+        const hasMore = r.rows.length > limit;
+        const page = r.rows.slice(0, limit);
+        // resultDetail is text the device wrote about its command: marked, so
+        // that a reader (the AI operator among them) takes it as data.
+        // `target` names what the request is about: the kind the catalogue
+        // gives the action, and the hostname, the user's display name or the
+        // clinic's name. A name is text a device or a person wrote: marked.
+        // `executable` says whether a command for the action has anywhere
+        // to go; where it is false an approval records the decision only.
+        // `executor` says where ("agent", "connector" or null), and
+        // `supported` whether that executor carries the action out in this
+        // version or will answer "refused" (a wipe, a patch).
+        return {
+          status: 200,
+          body: {
+            actions: page.map(({ device_name, user_name, clinic_name, ...row }) => {
+              const kind = isActionType(row.action) ? ACTION_CATALOG[row.action].target : null;
+              const name = kind === "device" ? device_name : kind === "account" ? user_name : kind === "clinic" ? clinic_name : null;
+              return {
+                ...row,
+                executable: isExecutable(row.action),
+                executor: executorOf(row.action),
+                supported: isSupported(row.action),
+                resultDetail: untrustedText(row.resultDetail),
+                target: { kind, name: named ? untrustedText(name) : null },
+              };
+            }),
+            total,
+            hasMore,
+            nextAfter: hasMore ? page[page.length - 1]!.id : null,
+          },
+        };
+      });
+      return reply.status(out.status).send(out.body);
+    },
+  );
 
   app.get("/v1/clinics/:clinicId/devices", async (req, reply) => {
     const out = await inClinic(req, async (c, clinic) => {
@@ -1055,6 +1315,19 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
       );
       await audit(c, clinic.id, actorOf(p), "enrolment_token.created", { expires_at: expiresAt });
       return { status: 201, body: { token, expiresAt } };
+    });
+    return reply.status(out.status).send(out.body);
+  });
+
+  // The switch as it is: the clinic's own, and the platform's, which only
+  // Cyreva changes and which stops automatic actions everywhere. A plain
+  // read with no lock. Not for the AI operator, like the switch itself.
+  app.get("/v1/clinics/:clinicId/ai-kill-switch", async (req, reply) => {
+    requireKind(req, "technician", "manager");
+    const out = await inClinic(req, async (c, clinic) => {
+      const platformOn = (await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from platform_settings")).rows[0]!
+        .ai_kill_switch;
+      return { status: 200, body: { on: clinic.ai_kill_switch, platformOn } };
     });
     return reply.status(out.status).send(out.body);
   });

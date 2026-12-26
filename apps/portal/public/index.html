@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en-CA">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Cyreva Desk</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/app.css">
+    <script type="module" src="/client/main.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to the main part of the page</a>
+    <div id="app">
+      <main id="main" class="signin-page">
+        <h1>Sign in to Cyreva Desk</h1>
+        <noscript>
+          <p class="notice warn">This page needs JavaScript to sign you in. Nothing you type here is sent while JavaScript is off.</p>
+        </noscript>
+        <!-- Replaced by the client when it starts. The field has no name, so
+             a submit with scripts off carries nothing; the server answers a
+             POST with 405 in any case. -->
+        <form class="card form signin" method="post">
+          <div class="field">
+            <label for="token">Manager sign-in token</label>
+            <input type="password" id="token" autocomplete="off" spellcheck="false">
+          </div>
+          <div class="buttons"><button type="submit" class="primary">Sign in</button></div>
+        </form>
+      </main>
+    </div>
+  </body>
+</html>

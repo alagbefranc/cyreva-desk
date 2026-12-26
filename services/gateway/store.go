@@ -32,11 +32,13 @@ var (
 	ErrReplay        = errors.New("request already seen")
 	ErrTooOften      = errors.New("device is checking in too often")
 	ErrKeyInUse      = errors.New("public key already belongs to a device")
-	ErrTicketRate    = errors.New("device has opened too many tickets")
-	ErrTicketInvalid = errors.New("ticket subject or details not acceptable")
-	ErrNonceInvalid  = errors.New("nonce not acceptable")
-	ErrAlertInvalid  = errors.New("alert kind, severity, dedup key or detail not acceptable")
-	ErrAlertRate     = errors.New("device has reported too many alerts")
+	// A hostname the database refuses: not one line of text (migration 0013).
+	ErrHostnameInvalid = errors.New("hostname not acceptable")
+	ErrTicketRate      = errors.New("device has opened too many tickets")
+	ErrTicketInvalid   = errors.New("ticket subject or details not acceptable")
+	ErrNonceInvalid    = errors.New("nonce not acceptable")
+	ErrAlertInvalid    = errors.New("alert kind, severity, dedup key or detail not acceptable")
+	ErrAlertRate       = errors.New("device has reported too many alerts")
 	// ErrBusy: the request could not be taken now: it found no place or no
 	// database connection before the request's deadline, a lock wait or the
 	// statement timeout ran out, a deadlock was not cleared by retrying, or

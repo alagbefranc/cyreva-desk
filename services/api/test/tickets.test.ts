@@ -861,7 +861,7 @@ describe("ticket text is data, never an instruction", () => {
     // manager's own token approves, each through its own route.
     expect((await api(t.tech, "PUT", `${c}/ai-kill-switch`, { on: false })).statusCode).toBe(200);
     const approved = await api(mgrToken, "POST", `${c}/actions/${wipe.id}/approve`, approval);
-    expect([approved.statusCode, approved.json()]).toEqual([200, { id: wipe.id, status: "dispatched" }]);
+    expect([approved.statusCode, approved.json()]).toEqual([200, { id: wipe.id, status: "dispatched", executable: true }]);
     expect((await q<{ approver_id: string }>("select approver_id from action_approvals where action_request_id = $1", [wipe.id]))[0]!.approver_id).toBe(mgr);
   });
 

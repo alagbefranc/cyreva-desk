@@ -18,6 +18,18 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.8)
 
+  apps/portal:
+    devDependencies:
+      '@cyreva/db':
+        specifier: workspace:*
+        version: link:../../packages/db
+      '@types/pg':
+        specifier: ^8.11.0
+        version: 8.23.1
+      pg:
+        specifier: ^8.13.0
+        version: 8.23.1
+
   packages/db:
     dependencies:
       pg:

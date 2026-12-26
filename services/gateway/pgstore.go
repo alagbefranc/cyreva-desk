@@ -199,6 +199,9 @@ func (s *PGStore) Enrol(ctx context.Context, token string, d Device) (string, er
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return "", ErrKeyInUse
 	}
+	if errors.As(err, &pgErr) && pgErr.Code == "CY028" {
+		return "", ErrHostnameInvalid
+	}
 	if err != nil {
 		return "", mapCheckinError(err)
 	}

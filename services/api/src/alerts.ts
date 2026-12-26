@@ -294,6 +294,9 @@ export function untrustedText(text: string | null): { untrusted: true; text: str
   return text === null ? null : { untrusted: true, text };
 }
 
+/** Sorts critical first: the place of an alert's severity, for the row called `row` in the query. */
+const severityRank = (row: string) => `array_position(array['critical', 'high', 'medium', 'low'], ${row}.severity)`;
+
 const alertParams = {
   type: "object",
   required: ["clinicId", "alertId"],
@@ -334,12 +337,14 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
             deviceId: { type: "string", maxLength: 36 },
             accountId: { type: "string", maxLength: 36 },
             limit: { type: "string", pattern: "^[0-9]{1,3}$" },
+            after: { type: "string", maxLength: 36 },
           },
         },
       },
     },
     async (req, reply) => {
       const f = req.query as Record<string, string | undefined>;
+      if (f.after !== undefined && !UUID.test(f.after)) throw httpError(400, "after must be an alert id");
       if (f.deviceId !== undefined && !UUID.test(f.deviceId)) throw httpError(400, "deviceId must be a device id");
       if (f.accountId !== undefined && !UUID.test(f.accountId)) throw httpError(400, "accountId must be an identity account id");
       const limit = Math.min(Math.max(Number(f.limit ?? 50), 1), 100);
@@ -355,13 +360,47 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
         if (f.kind) add("kind = ?", f.kind);
         if (f.deviceId) add("device_id = ?", f.deviceId);
         if (f.accountId) add("account_id = ?", f.accountId);
-        params.push(limit);
+        if (f.after !== undefined) {
+          const known = await c.query("select 1 from alerts where id = $1 and clinic_id = $2", [f.after, clinic.id]);
+          if (known.rowCount === 0) return { status: 400, body: { error: "after is not an alert of this clinic" } };
+        }
+        const total = (
+          await c.query<{ n: number }>(`select count(*)::int as n from alerts where ${where.join(" and ")}`, params)
+        ).rows[0]!.n;
+        // The most severe first, and within a severity the newest first: when
+        // a list is longer than a page, what is left for the next page is the
+        // oldest of the least severe, never a critical alert behind a hundred
+        // low ones. The page starts after the cursor's own row as it stands
+        // now, compared inside the database (its time has more digits than a
+        // client could send back).
+        let page = "";
+        if (f.after !== undefined) {
+          params.push(f.after);
+          page = `and (select ${severityRank("x")} < ${severityRank("alerts")}
+                         or (x.severity = alerts.severity
+                             and (alerts.created_at < x.created_at
+                                  or (alerts.created_at = x.created_at and alerts.id > x.id)))
+                       from alerts x where x.id = $${params.length} and x.clinic_id = $1)`;
+        }
+        params.push(limit + 1);
         const r = await c.query<AlertRow>(
-          `select ${ALERT_COLUMNS} from alerts where ${where.join(" and ")}
-           order by created_at desc, id limit $${params.length}`,
+          `select ${ALERT_COLUMNS} from alerts where ${where.join(" and ")} ${page}
+           order by ${severityRank("alerts")}, created_at desc, id limit $${params.length}`,
           params,
         );
-        return { status: 200, body: { alerts: r.rows.map(alertJson) } };
+        const hasMore = r.rows.length > limit;
+        const rows = r.rows.slice(0, limit);
+        return {
+          status: 200,
+          body: {
+            alerts: rows.map(alertJson),
+            // How many alerts match the filters in all, on every page.
+            total,
+            hasMore,
+            // What to send as `after` for the page that follows, or null.
+            nextAfter: hasMore ? rows[rows.length - 1]!.id : null,
+          },
+        };
       });
       return reply.status(out.status).send(out.body);
     },
@@ -593,15 +632,24 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
   app.get("/v1/clinics/:clinicId/isolation-allow-list", async (req, reply) => {
     const out = await inClinic(req, async (c, clinic) => {
       const row = (
-        await c.query<{ allow: string; set_by: string; set_at: Date }>(
-          "select allow, set_by, set_at from clinic_isolation_allowlists where clinic_id = $1",
+        await c.query<{ allow: string; set_by: string; set_at: Date; version: number }>(
+          "select allow, set_by, set_at, version from clinic_isolation_allowlists where clinic_id = $1",
           [clinic.id],
         )
       ).rows[0];
-      if (!row) return { status: 200, body: { set: false, allow: [], setBy: null, setAt: null } };
+      // `version` counts the changes: 0 while nobody has set a list, 1 for
+      // the first, one more for each after it. A save sends it back as
+      // `basedOnVersion`.
+      if (!row) return { status: 200, body: { set: false, allow: [], setBy: null, setAt: null, version: 0 } };
       return {
         status: 200,
-        body: { set: true, allow: row.allow === "" ? [] : row.allow.split(","), setBy: row.set_by, setAt: row.set_at },
+        body: {
+          set: true,
+          allow: row.allow === "" ? [] : row.allow.split(","),
+          setBy: row.set_by,
+          setAt: row.set_at,
+          version: row.version,
+        },
       };
     });
     return reply.status(out.status).send(out.body);
@@ -617,6 +665,10 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
           additionalProperties: false,
           properties: {
             allow: { type: "array", maxItems: ALLOW_MAX_ENTRIES, items: { type: "string", maxLength: 253 } },
+            // The `version` the edit started from (GET). With it, a save is
+            // refused when the list has changed since; without it the save
+            // replaces whatever is there.
+            basedOnVersion: { type: "integer", minimum: 0 },
           },
         },
       },
@@ -627,6 +679,7 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
       requireKind(req, "technician", "manager");
       const p = req.principal;
       requireRecordable(p);
+      const { basedOnVersion } = req.body as { basedOnVersion?: number };
       const entries = (req.body as { allow: string[] }).allow.map((e) => e.trim().toLowerCase());
       entries.forEach((entry, i) => {
         const problem = allowEntryProblem(entry);
@@ -636,16 +689,48 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
       const allow = [...new Set(entries)].join(",");
       if (Buffer.byteLength(allow) > ALLOW_MAX_BYTES) throw httpError(400, `the list must fit in ${ALLOW_MAX_BYTES} bytes`);
       const out = await administer(req, async (c, clinic) => {
-        await c.query(
-          `insert into clinic_isolation_allowlists (clinic_id, allow, set_by) values ($1, $2, $3)
-           on conflict (clinic_id) do update set allow = excluded.allow, set_by = excluded.set_by, set_at = now()`,
-          [clinic.id, allow, actorOf(p)],
-        );
+        // Under the clinic's audit lock (administer), which every change of
+        // the list holds: the version read here is the one this save
+        // replaces. The row lock is the one the update takes anyway.
+        const current =
+          (
+            await c.query<{ version: number }>(
+              "select version from clinic_isolation_allowlists where clinic_id = $1 for update",
+              [clinic.id],
+            )
+          ).rows[0]?.version ?? 0;
+        if (basedOnVersion !== undefined && basedOnVersion !== current) {
+          // Someone else saved in between. Nothing is written; the caller
+          // reads the list again and shows what changed.
+          return {
+            status: 409,
+            body: { error: "the allow-list has changed since it was read", code: "allow_list_changed", version: current },
+          };
+        }
+        // The database counts the version (migration 0013).
+        const saved = (
+          await c.query<{ version: number; set_by: string; set_at: Date }>(
+            `insert into clinic_isolation_allowlists (clinic_id, allow, set_by) values ($1, $2, $3)
+             on conflict (clinic_id) do update set allow = excluded.allow, set_by = excluded.set_by, set_at = now()
+             returning version, set_by, set_at`,
+            [clinic.id, allow, actorOf(p)],
+          )
+        ).rows[0]!;
         await audit(c, clinic.id, actorOf(p), "isolation_allowlist.changed", {
           entries: allow === "" ? 0 : allow.split(",").length,
           allow,
+          version: saved.version,
         });
-        return { status: 200, body: { set: true, allow: allow === "" ? [] : allow.split(",") } };
+        return {
+          status: 200,
+          body: {
+            set: true,
+            allow: allow === "" ? [] : allow.split(","),
+            setBy: saved.set_by,
+            setAt: saved.set_at,
+            version: saved.version,
+          },
+        };
       });
       return reply.status(out.status).send(out.body);
     },

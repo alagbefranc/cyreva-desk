@@ -213,6 +213,73 @@ describe("one lock order for every audited route", () => {
   });
 });
 
+describe("approve and decline of one request", () => {
+  const decline = (f: Fixture, id: string) =>
+    call(f.mgrToken, "POST", `/v1/clinics/${f.c}/actions/${id}/decline`, { action: "device.wipe", targetId: f.dev, params: {} });
+
+  it("a decline takes the decision lock, then the audit lock, and no row before them", async () => {
+    const f = await newClinic("Decline order");
+    const wipe = await pendingWipe(f);
+    const holder = await side();
+    const probe = await side();
+    await holder.query(`select pg_advisory_lock(${AUDIT})`, [f.c]);
+    const pending = decline(f, wipe);
+    await waitForAdvisory();
+    const got = await holder.query<{ got: boolean }>(`select pg_try_advisory_lock(${DECISION}) as got`, [f.c]);
+    expect(got.rows[0]!.got, "the decision lock is held by the waiting decline").toBe(false);
+    await probe.query("begin");
+    for (const table of ["clinics where id = $1", "users where clinic_id = $1", "action_requests where clinic_id = $1", "devices where clinic_id = $1"]) {
+      await expect(probe.query(`select 1 from ${table} for update nowait`, [f.c]), table).resolves.toBeDefined();
+    }
+    await probe.query("rollback");
+    await holder.query("select pg_advisory_unlock_all()");
+    expect((await pending).statusCode).toBe(200);
+    expect((await q<{ v: string | null }>("select audit_log_verify($1) as v", [f.c]))[0]!.v).toBeNull();
+  });
+
+  it("racing each other, exactly one wins: a command is queued or the request is declined, never both", { timeout: 60_000 }, async () => {
+    const f = await newClinic("Race");
+    const holder = await side();
+    const state = async (wipe: string) => {
+      const status = (await q<{ status: string }>("select status from action_requests where id = $1", [wipe]))[0]!.status;
+      const commands = (await q("select 1 from commands where action_request_id = $1", [wipe])).length;
+      const approvals = (await q("select 1 from action_approvals where action_request_id = $1", [wipe])).length;
+      const declines = (await q("select 1 from action_declines where action_request_id = $1", [wipe])).length;
+      return [status, commands, approvals, declines];
+    };
+    // Both wait on the clinic's decision lock, the first to arrive in front,
+    // and are let go together. Postgres grants a lock in the order of
+    // waiting, so the first wins and the second finds nothing left to decide.
+    for (const first of ["approve", "decline"] as const) {
+      const wipe = await pendingWipe(f);
+      await holder.query(`select pg_advisory_lock(${DECISION})`, [f.c]);
+      const a = first === "approve" ? approve(f, wipe) : decline(f, wipe);
+      await waitForAdvisory(1);
+      const b = first === "approve" ? decline(f, wipe) : approve(f, wipe);
+      await waitForAdvisory(2);
+      await holder.query("select pg_advisory_unlock_all()");
+      const [won, lost] = await Promise.all([a, b]);
+      expect([won.statusCode, lost.statusCode], first).toEqual([200, 409]);
+      expect(lost.json().error).toBe("action is not waiting for approval");
+      expect(await state(wipe), first).toEqual(first === "approve" ? ["dispatched", 1, 1, 0] : ["declined", 0, 0, 1]);
+    }
+    // And sent at the same moment, in either order: whoever wins, only one does.
+    for (let round = 0; round < 8; round++) {
+      const wipe = await pendingWipe(f);
+      await holder.query(`select pg_advisory_lock(${DECISION})`, [f.c]);
+      const sends = round % 2 === 0 ? [approve(f, wipe), decline(f, wipe)] : [decline(f, wipe), approve(f, wipe)];
+      await waitForAdvisory(2);
+      await holder.query("select pg_advisory_unlock_all()");
+      const [a, b] = await Promise.all(sends);
+      expect([a!.statusCode, b!.statusCode].sort(), `round ${round}`).toEqual([200, 409]);
+      const now = await state(wipe);
+      expect(now, `round ${round}`).toEqual(now[0] === "declined" ? ["declined", 0, 0, 1] : ["dispatched", 1, 1, 0]);
+      expect([a!, b!].find((r) => r.statusCode === 200)!.json().status).toBe(now[0]);
+    }
+    expect((await q<{ v: string | null }>("select audit_log_verify($1) as v", [f.c]))[0]!.v).toBeNull();
+  });
+});
+
 describe("the second layer: a deadlock victim is run again, and a busy answer says when to come back", () => {
   it("an action request and an approval that Postgres picks as deadlock victims are run again", { timeout: 30_000 }, async () => {
     const f = await newClinic("Victim");

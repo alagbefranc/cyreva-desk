@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/alagbefranc/cyreva-desk/internal/protocol"
 )
@@ -65,6 +67,24 @@ var knownFacts = map[string]bool{
 func KnownFact(name string) bool { return knownFacts[name] }
 
 var allowedPlatforms = map[string]bool{"windows": true, "macos": true, "linux": true}
+
+// hostnameOK says whether a device may enrol under this name: not empty, at
+// most maxHostname bytes, valid UTF-8, and one line of text. A name is shown
+// to the clinic's manager beside a request to act on that device, so it may
+// hold no control character (which covers every line break and tab) and
+// neither of the Unicode line and paragraph separators. The database refuses
+// the same names (devices_hostname_one_line, migration 0013).
+func hostnameOK(name string) bool {
+	if name == "" || len(name) > maxHostname || !utf8.ValidString(name) {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return false
+		}
+	}
+	return true
+}
 
 // plainDetail keeps printable ASCII and replaces everything else with a
 // space, including bidi and line-separator characters. The detail is shown
@@ -526,7 +546,7 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "public_key must be a base64 ed25519 key")
 		return
 	}
-	if req.Hostname == "" || len(req.Hostname) > maxHostname || !allowedPlatforms[req.Platform] {
+	if !hostnameOK(req.Hostname) || !allowedPlatforms[req.Platform] {
 		if over {
 			tooMany()
 			return
@@ -607,6 +627,12 @@ func (s *Server) handleEnrol(w http.ResponseWriter, r *http.Request) {
 	})
 	if errors.Is(err, ErrTokenInvalid) {
 		fail(w, http.StatusUnauthorized, "enrolment token rejected")
+		return
+	}
+	if errors.Is(err, ErrHostnameInvalid) {
+		// The database's own refusal of a name hostnameOK let through. The
+		// enrolment was rolled back: the token is not used up.
+		fail(w, http.StatusBadRequest, "hostname or platform invalid")
 		return
 	}
 	if errors.Is(err, ErrKeyInUse) {
