@@ -97,7 +97,6 @@ jobs:
       # Playwright is not a dependency of the workspace (docs/adr/0012): it is
       # installed for this job only, at this version, beside the checkout.
       PLAYWRIGHT_VERSION: "1.63.0"
-      PORTAL_E2E_LOG_DIR: ${{ runner.temp }}/portal-e2e-logs
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -110,7 +109,8 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/playwright" --no-save --no-audit --no-fund "playwright@$PLAYWRIGHT_VERSION"
           echo "NODE_PATH=$RUNNER_TEMP/playwright/node_modules" >> "$GITHUB_ENV"
-          mkdir -p "$PORTAL_E2E_LOG_DIR"
+          mkdir -p "$RUNNER_TEMP/portal-e2e-logs"
+          echo "PORTAL_E2E_LOG_DIR=$RUNNER_TEMP/portal-e2e-logs" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
