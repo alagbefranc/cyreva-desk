@@ -28,6 +28,77 @@ export interface FakeDevice {
   lastSyncDateTime?: string;
 }
 
+/** One line of the sign-in log. errorCode 0 is a successful sign-in. */
+export interface FakeSignInEvent {
+  id: string;
+  userId: string;
+  createdDateTime: string;
+  errorCode?: number;
+  countryOrRegion?: string;
+  city?: string;
+  ipAddress?: string;
+  appDisplayName?: string;
+  riskLevelDuringSignIn?: string;
+  riskState?: string;
+}
+
+/** An inbox rule in the shape Graph's messageRule is believed to have. */
+export interface FakeInboxRule {
+  id: string;
+  displayName: string;
+  isEnabled?: boolean;
+  conditions?: {
+    subjectContains?: string[];
+    bodyContains?: string[];
+    bodyOrSubjectContains?: string[];
+    senderContains?: string[];
+    headerContains?: string[];
+    recipientContains?: string[];
+    fromAddresses?: { name?: string; address: string }[];
+    sentToAddresses?: { name?: string; address: string }[];
+    hasAttachments?: boolean;
+  };
+  actions?: {
+    forwardTo?: string[];
+    forwardAsAttachmentTo?: string[];
+    redirectTo?: string[];
+    delete?: boolean;
+    permanentDelete?: boolean;
+    markAsRead?: boolean;
+    moveToFolder?: string;
+  };
+}
+
+export interface FakeGrant {
+  id: string;
+  clientId: string;
+  consentType: "Principal" | "AllPrincipals";
+  principalId?: string | null;
+  scope: string;
+}
+
+export interface FakeServicePrincipal {
+  id: string;
+  appId: string;
+  appDisplayName: string;
+  verifiedPublisherId?: string | null;
+  appOwnerOrganizationId?: string;
+}
+
+/**
+ * The application permission the fake asks for on each read used by account
+ * takeover detection. These names are what we BELIEVE Microsoft requires
+ * (ADR 0010, "To verify"); the fake only makes the code's handling of a
+ * missing one testable.
+ */
+export const FAKE_PERMISSIONS = {
+  signIns: "AuditLog.Read.All",
+  inboxRules: "MailboxSettings.Read",
+  grants: "Directory.Read.All",
+  servicePrincipals: "Application.Read.All",
+  domains: "Domain.Read.All",
+} as const;
+
 export interface FakeTenant {
   displayName: string;
   /** False: the app has not been consented to, so no token is issued. */
@@ -38,6 +109,14 @@ export interface FakeTenant {
   /** "forbidden" answers 403, as a tenant without the licence does. */
   mfa: Map<string, boolean> | "forbidden";
   devices: FakeDevice[] | "forbidden";
+  signIns: FakeSignInEvent[];
+  /** User ID to that mailbox's rules. "none": the account has no mailbox (404). A user not listed has no rules. */
+  inboxRules: Map<string, FakeInboxRule[] | "none">;
+  permissionGrants: FakeGrant[];
+  servicePrincipals: FakeServicePrincipal[];
+  domains: { id: string; isVerified: boolean }[];
+  /** Permissions consented to. A read whose permission (FAKE_PERMISSIONS) is missing answers 403. */
+  granted: Set<string> | "all";
 }
 
 /** Who signs in at the fake's authorize endpoint, and how the ID token is bent for a test. */
@@ -155,6 +234,12 @@ export class FakeGraph {
       roles: t.roles ?? new Map([[GLOBAL_ADMINISTRATOR_ROLE, []]]),
       mfa: t.mfa ?? new Map(),
       devices: t.devices ?? [],
+      signIns: t.signIns ?? [],
+      inboxRules: t.inboxRules ?? new Map(),
+      permissionGrants: t.permissionGrants ?? [],
+      servicePrincipals: t.servicePrincipals ?? [],
+      domains: t.domains ?? [],
+      granted: t.granted ?? "all",
     };
     this.tenants.set(id.toLowerCase(), tenant);
     return tenant;
@@ -308,11 +393,13 @@ export class FakeGraph {
 
   private page(call: FakeCall, items: unknown[]): FakeReply {
     const skip = Number(call.query.get("$skiptoken") ?? "0");
-    const value = items.slice(skip, skip + this.pageSize);
+    const top = Number(call.query.get("$top") ?? "0");
+    const size = top > 0 ? Math.min(top, this.pageSize) : this.pageSize;
+    const value = items.slice(skip, skip + size);
     const body: Record<string, unknown> = { value };
-    if (skip + this.pageSize < items.length) {
+    if (skip + size < items.length) {
       const next = new URL(call.url);
-      next.searchParams.set("$skiptoken", String(skip + this.pageSize));
+      next.searchParams.set("$skiptoken", String(skip + size));
       body["@odata.nextLink"] = next.toString();
     }
     return { status: 200, body };
@@ -362,6 +449,114 @@ export class FakeGraph {
       if (path === "/deviceManagement/managedDevices") {
         if (tenant.devices === "forbidden") return forbidden;
         return this.page(call, tenant.devices);
+      }
+      const badRequest: FakeReply = {
+        status: 400,
+        body: { error: { code: "BadRequest", message: "FAKE-BODY-TEXT unsupported query" } },
+      };
+      const may = (permission: string) => tenant.granted === "all" || tenant.granted.has(permission);
+      if (path === "/auditLogs/signIns") {
+        if (!may(FAKE_PERMISSIONS.signIns)) return forbidden;
+        // The one filter the client sends, optionally with the one risk clause
+        // (the re-reading of risky sign-ins), and the two orders. Anything
+        // else is refused, so a change to the query does not pass unnoticed.
+        const filter = /^createdDateTime ge (\S+) and status\/errorCode eq 0( and \(riskState eq 'atRisk' or riskState eq 'confirmedCompromised'\))?$/.exec(
+          call.query.get("$filter") ?? "",
+        );
+        const order = call.query.get("$orderby");
+        if (!filter || Number.isNaN(Date.parse(filter[1]!)) || (order !== null && order !== "createdDateTime asc" && order !== "createdDateTime desc")) {
+          return badRequest;
+        }
+        const since = Date.parse(filter[1]!);
+        const rows = tenant.signIns
+          .filter((s) => (s.errorCode ?? 0) === 0 && Date.parse(s.createdDateTime) >= since)
+          .filter((s) => filter[2] === undefined || s.riskState === "atRisk" || s.riskState === "confirmedCompromised")
+          .sort((a, b) => (Date.parse(a.createdDateTime) - Date.parse(b.createdDateTime)) * (order === "createdDateTime asc" ? 1 : -1));
+        return this.page(
+          call,
+          rows.map((s) => ({
+            id: s.id,
+            createdDateTime: s.createdDateTime,
+            userId: s.userId,
+            userPrincipalName: "FAKE-SIGNIN-UPN@clinic.test",
+            appDisplayName: s.appDisplayName ?? "Office 365 Exchange Online",
+            ipAddress: s.ipAddress ?? "203.0.113.7",
+            status: { errorCode: s.errorCode ?? 0, failureReason: "FAKE-BODY-TEXT" },
+            location: { city: s.city ?? "", countryOrRegion: s.countryOrRegion ?? "" },
+            riskLevelDuringSignIn: s.riskLevelDuringSignIn ?? "none",
+            riskState: s.riskState ?? "none",
+          })),
+        );
+      }
+      const rules = /^\/users\/([0-9a-f-]{36})\/mailFolders\/inbox\/messageRules$/.exec(path);
+      if (rules) {
+        if (!may(FAKE_PERMISSIONS.inboxRules)) return forbidden;
+        if (!tenant.users.some((u) => u.id === rules[1])) return notFound;
+        const list = tenant.inboxRules.get(rules[1]!) ?? [];
+        if (list === "none") {
+          return { status: 404, body: { error: { code: "MailboxNotEnabledForRESTAPI", message: "FAKE-BODY-TEXT" } } };
+        }
+        const recipients = (a: string[] | undefined) => (a ?? []).map((address) => ({ emailAddress: { name: "FAKE-RECIPIENT-NAME", address } }));
+        return this.page(
+          call,
+          list.map((r, i) => ({
+            id: r.id,
+            displayName: r.displayName,
+            sequence: i + 1,
+            isEnabled: r.isEnabled ?? true,
+            conditions: {
+              ...(r.conditions ?? {}),
+              ...(r.conditions?.fromAddresses ? { fromAddresses: r.conditions.fromAddresses.map((emailAddress) => ({ emailAddress })) } : {}),
+              ...(r.conditions?.sentToAddresses ? { sentToAddresses: r.conditions.sentToAddresses.map((emailAddress) => ({ emailAddress })) } : {}),
+            },
+            actions: {
+              ...(r.actions?.forwardTo ? { forwardTo: recipients(r.actions.forwardTo) } : {}),
+              ...(r.actions?.forwardAsAttachmentTo ? { forwardAsAttachmentTo: recipients(r.actions.forwardAsAttachmentTo) } : {}),
+              ...(r.actions?.redirectTo ? { redirectTo: recipients(r.actions.redirectTo) } : {}),
+              ...(r.actions?.delete ? { delete: true } : {}),
+              ...(r.actions?.permanentDelete ? { permanentDelete: true } : {}),
+              ...(r.actions?.markAsRead ? { markAsRead: true } : {}),
+              ...(r.actions?.moveToFolder ? { moveToFolder: r.actions.moveToFolder } : {}),
+            },
+          })),
+        );
+      }
+      if (path === "/oauth2PermissionGrants") {
+        if (!may(FAKE_PERMISSIONS.grants)) return forbidden;
+        return this.page(
+          call,
+          tenant.permissionGrants.map((g) => ({
+            id: g.id,
+            clientId: g.clientId,
+            consentType: g.consentType,
+            principalId: g.principalId ?? null,
+            resourceId: "00000000-0000-4000-8000-00000000feed",
+            scope: g.scope,
+          })),
+        );
+      }
+      const sp = /^\/servicePrincipals\/([0-9a-f-]{36})$/.exec(path);
+      if (sp) {
+        if (!may(FAKE_PERMISSIONS.servicePrincipals)) return forbidden;
+        const found = tenant.servicePrincipals.find((x) => x.id === sp[1]);
+        if (!found) return notFound;
+        return {
+          status: 200,
+          body: {
+            id: found.id,
+            appId: found.appId,
+            appDisplayName: found.appDisplayName,
+            appOwnerOrganizationId: found.appOwnerOrganizationId ?? "00000000-0000-4000-8000-0000000000aa",
+            verifiedPublisher: {
+              displayName: found.verifiedPublisherId ? "FAKE-PUBLISHER" : null,
+              verifiedPublisherId: found.verifiedPublisherId ?? null,
+            },
+          },
+        };
+      }
+      if (path === "/domains") {
+        if (!may(FAKE_PERMISSIONS.domains)) return forbidden;
+        return this.page(call, tenant.domains.map((d) => ({ id: d.id, isVerified: d.isVerified, isDefault: false })));
       }
       return notFound;
     }

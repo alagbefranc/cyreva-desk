@@ -6,7 +6,10 @@ import {
   type Approval,
   type PastAction,
   type PolicyContext,
+  ACCOUNT_DETECTION_ACTIONS,
+  ACCOUNT_DETECTION_ID,
   DETECTION_ACTIONS,
+  detectionMay,
   evaluate,
   isAutomatic,
 } from "../src/index.ts";
@@ -279,5 +282,71 @@ describe("detection", () => {
     }));
     const d = evaluate(detection("device.isolate", "dev-3"), ctx({ recentAiActions: isolated }));
     expect(d).toMatchObject({ outcome: "execute_pending_confirmation", tier: 2 });
+  });
+});
+
+describe("detection of account takeover (detection:account)", () => {
+  const account = (action: string, targetId = "user-1"): ActionRequest => ({
+    clinicId: CLINIC,
+    action,
+    targetId,
+    requestedBy: "detection",
+    requesterId: ACCOUNT_DETECTION_ID,
+  });
+  const revoke = new Set<ActionType>(["account.revoke_sessions"]);
+
+  it("may ask for revoking sessions and for nothing else: no lock, no reset, nothing on a device", () => {
+    for (const action of Object.keys(ACTION_CATALOG) as ActionType[]) {
+      const d = evaluate(account(action), ctx());
+      if (action === "account.revoke_sessions") expect(d).toMatchObject({ outcome: "execute", tier: 1 });
+      else expect(d, action).toEqual({ outcome: "deny", reason: `detection may not request "${action}"` });
+      expect(detectionMay(ACCOUNT_DETECTION_ID, action)).toBe(action === "account.revoke_sessions");
+    }
+    expect([...ACCOUNT_DETECTION_ACTIONS]).toEqual(["account.revoke_sessions"]);
+  });
+
+  it("a device rule cannot revoke sessions, and the account rules cannot isolate", () => {
+    const decoy: ActionRequest = { ...account("account.revoke_sessions"), requesterId: "decoy" };
+    expect(evaluate(decoy, ctx()).outcome).toBe("deny");
+    expect(evaluate(account("device.isolate", "dev-1"), ctx()).outcome).toBe("deny");
+    expect(detectionMay("decoy", "account.revoke_sessions")).toBe(false);
+    expect(detectionMay("decoy", "device.isolate")).toBe(true);
+  });
+
+  it("is in shadow mode until the clinic grants autonomy for revoking sessions", () => {
+    expect(evaluate(account("account.revoke_sessions"), ctx({ automaticActions: new Set(["device.isolate"]) }))).toMatchObject({
+      outcome: "shadow",
+    });
+    expect(evaluate(account("account.revoke_sessions"), ctx({ automaticActions: revoke })).outcome).toBe("execute");
+  });
+
+  it.each([
+    ["clinic", { global: false, clinic: true }],
+    ["global", { global: true, clinic: false }],
+  ])("is stopped by the %s kill switch", (_name, killSwitch) => {
+    expect(evaluate(account("account.revoke_sessions"), ctx({ killSwitch, automaticActions: revoke }))).toEqual({
+      outcome: "deny",
+      reason: "kill switch is on: no automatic actions",
+    });
+  });
+
+  it("shares the account blast radius with the AI operator: five accounts an hour, the sixth is escalated", () => {
+    const touched: PastAction[] = [1, 2, 3, 4, 5].map((n) => ({
+      action: n % 2 ? "account.revoke_sessions" : "account.lock",
+      targetId: `user-${n}`,
+      at: new Date(NOW.getTime() - 60_000),
+    }));
+    const c = ctx({ recentAiActions: touched, automaticActions: revoke });
+    expect(evaluate(account("account.revoke_sessions", "user-6"), c)).toMatchObject({ outcome: "pause_and_escalate" });
+    // An account already acted on in the window takes no further place.
+    expect(evaluate(account("account.revoke_sessions", "user-2"), c).outcome).toBe("execute");
+    // Devices are counted on their own.
+    const devices: PastAction[] = [1, 2, 3, 4, 5].map((n) => ({ action: "device.isolate", targetId: `dev-${n}`, at: new Date(NOW.getTime() - 60_000) }));
+    expect(evaluate(account("account.revoke_sessions", "user-6"), ctx({ recentAiActions: devices, automaticActions: revoke })).outcome).toBe("execute");
+  });
+
+  it("cannot be approved into anything else", () => {
+    const req = { ...account("account.delete"), approval: approval({ action: "account.delete", targetId: "user-1" }) };
+    expect(evaluate(req, ctx()).outcome).toBe("deny");
   });
 });

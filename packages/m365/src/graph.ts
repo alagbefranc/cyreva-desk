@@ -53,13 +53,21 @@ export class GraphError extends Error {
   readonly status: number;
   /** Graph's or the token endpoint's error code, reduced to safe characters. May be empty. */
   readonly code: string;
+  /**
+   * How long the server asked us to stay away, in milliseconds, when the
+   * call ended on a 429 or 503 that carried a Retry-After header (after the
+   * client's own retries, or because the wait did not fit the deadline).
+   * At most a day. Undefined otherwise.
+   */
+  readonly retryAfterMs: number | undefined;
 
-  constructor(kind: GraphErrorKind, what: string, status = 0, code = "") {
+  constructor(kind: GraphErrorKind, what: string, status = 0, code = "", retryAfterMs?: number) {
     super(kind === "http" ? `${what}: HTTP ${status}${code ? ` (${code})` : ""}` : `${what}: ${kind}`);
     this.name = "GraphError";
     this.kind = kind;
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -105,6 +113,100 @@ export interface IntuneDevice {
   complianceState: string;
   isEncrypted: boolean | null;
   lastSyncDateTime: string | null;
+}
+
+/** Options for a list that may be cut short. */
+export interface PageOptions extends CallOptions {
+  /** Pages read at most for this list. Never more than the client's own maxPages. */
+  maxPages?: number;
+}
+
+/**
+ * A list that is allowed to end early. `complete` is false when the page
+ * limit was reached or a page could not be read; `error` says why in the
+ * second case. `rows` holds what was read before that, in the order read.
+ */
+export interface Paged<T> {
+  rows: T[];
+  complete: boolean;
+  error?: GraphError;
+}
+
+/** One successful sign-in, as far as the detection rules need it. No token, no device detail. */
+export interface SignIn {
+  id: string;
+  userId: string;
+  /** ISO 8601, UTC. */
+  createdDateTime: string;
+  /** Two capital letters, or null when Microsoft gave no usable country. */
+  country: string | null;
+  city: string;
+  ipAddress: string;
+  appDisplayName: string;
+  riskLevel: string;
+  riskState: string;
+}
+
+/**
+ * An inbox rule's metadata. `contains` is the text of the rule's own text
+ * conditions (what the mailbox owner, or an intruder, typed into the rule),
+ * lower-cased: subject, body, sender, header and recipient words. `people`
+ * is the names and addresses of its "from" and "sent to" lists, lower-cased,
+ * kept apart because a person's name or an address is matched more narrowly
+ * (classifyInboxRule). No message is read.
+ */
+export interface InboxRule {
+  id: string;
+  displayName: string;
+  isEnabled: boolean;
+  forwardTo: string[];
+  forwardAsAttachmentTo: string[];
+  redirectTo: string[];
+  delete: boolean;
+  permanentDelete: boolean;
+  markAsRead: boolean;
+  /** The id of the folder mail is moved to (an opaque id, not a name), or null. */
+  moveToFolder: string | null;
+  contains: string[];
+  people: string[];
+  /** False when the rule has no condition at all: it applies to every message. */
+  hasConditions: boolean;
+  /**
+   * Which of the rule's lists were longer than is read (RULE_LIST_MAX
+   * entries each): "recipients" for the forward and redirect lists,
+   * "conditions" for the word lists. Empty for every ordinary rule. A rule
+   * that is cut is reported as such, never treated as clean.
+   */
+  truncated: ("recipients" | "conditions")[];
+}
+
+/** Entries read from one recipient list or one condition list of a rule. */
+export const RULE_LIST_MAX = 1000;
+
+/** A mailbox's rules. `mailbox` is false when the account has no mailbox Graph can read (404). */
+export interface InboxRules extends Paged<InboxRule> {
+  mailbox: boolean;
+}
+
+export interface PermissionGrant {
+  id: string;
+  /** Object id of the application's service principal. */
+  clientId: string;
+  consentType: string;
+  /** The user who consented; null for a tenant-wide grant. */
+  principalId: string | null;
+  /** Scope names separated by spaces, as Graph gives them. */
+  scope: string;
+}
+
+export interface ServicePrincipal {
+  id: string;
+  appId: string;
+  appDisplayName: string;
+  /** Null when the publisher is not verified. */
+  verifiedPublisherId: string | null;
+  /** The tenant the application is registered in. */
+  appOwnerOrganizationId: string | null;
 }
 
 /** The one origin sign-ins and consents are sent to. */
@@ -192,8 +294,28 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 const CONTROL = /[\u0000-\u001f\u007f]/g;
 
+/**
+ * Text a tenant wrote, made safe to carry: control characters become spaces,
+ * and the result is cut to `max` UTF-16 units on a whole character, so a cut
+ * never leaves half of a surrogate pair. Half a pair that was already in the
+ * text becomes "?". A lone surrogate is not valid Unicode: JSON writes it as
+ * an escape that Postgres refuses, and one such name would otherwise make a
+ * whole batch unstorable.
+ */
+export function cleanText(v: unknown, max: number): string {
+  if (typeof v !== "string") return "";
+  let out = "";
+  // One unit more than can be kept, so a pair that straddles the limit is seen whole and dropped.
+  for (const ch of v.slice(0, max + 1).replace(CONTROL, " ")) {
+    if (out.length + ch.length > max) break;
+    const code = ch.charCodeAt(0);
+    out += ch.length === 1 && code >= 0xd800 && code <= 0xdfff ? "?" : ch;
+  }
+  return out;
+}
+
 function text(v: unknown, max: number): string {
-  return typeof v === "string" ? v.replace(CONTROL, " ").slice(0, max) : "";
+  return cleanText(v, max);
 }
 
 function timestamp(v: unknown): string | null {
@@ -348,8 +470,17 @@ export class GraphClient {
       deadline: number | undefined;
       maxRetries?: number;
     },
-  ): Promise<{ status: number; body: string }> {
+  ): Promise<{ status: number; body: string; retryAfterMs?: number }> {
     const left = () => (opts.deadline === undefined ? Number.POSITIVE_INFINITY : opts.deadline - this.now());
+    // What the server asked for, not what this client is willing to sleep.
+    const asked = (res: FetchResponse) => {
+      const header = res.headers.get("retry-after");
+      if (header === null) return {};
+      const seconds = Number(header);
+      const date = Date.parse(header);
+      const ms = header.trim() !== "" && Number.isFinite(seconds) ? seconds * 1000 : Number.isNaN(date) ? Number.NaN : date - this.now();
+      return Number.isNaN(ms) ? {} : { retryAfterMs: Math.min(Math.max(Math.ceil(ms), 0), 24 * 60 * 60 * 1000) };
+    };
     for (let attempt = 0; ; attempt++) {
       if (left() <= 0) throw new GraphError("deadline", what);
       let res: FetchResponse;
@@ -369,10 +500,11 @@ export class GraphClient {
       if (body.length > MAX_BODY_CHARS) throw new GraphError("protocol", `${what}: response too large`);
       const retryable =
         res.status === 429 || res.status === 503 || (opts.retryGateway && (res.status === 502 || res.status === 504));
-      if (!retryable || attempt >= (opts.maxRetries ?? this.maxRetries)) return { status: res.status, body };
+      if (!retryable) return { status: res.status, body };
+      if (attempt >= (opts.maxRetries ?? this.maxRetries)) return { status: res.status, body, ...asked(res) };
       const wait = this.retryDelayMs(res.headers.get("retry-after"), attempt);
       // Not enough time left to wait and try again: report the throttling as it is.
-      if (wait >= left()) return { status: res.status, body };
+      if (wait >= left()) return { status: res.status, body, ...asked(res) };
       await this.sleep(wait);
     }
   }
@@ -384,7 +516,7 @@ export class GraphClient {
     url: string,
     json?: unknown,
     deadline?: number,
-  ): Promise<{ status: number; body: string }> {
+  ): Promise<{ status: number; body: string; retryAfterMs?: number }> {
     if (!isGuid(tenantId)) throw new GraphError("input", "tenant ID is not a GUID");
     for (let attempt = 0; ; attempt++) {
       const token = await this.token(tenantId, deadline);
@@ -406,18 +538,66 @@ export class GraphClient {
     }
   }
 
-  private fail(status: number, body: string): never {
+  private fail(status: number, body: string, retryAfterMs?: number): never {
     const parsed = parseJson(body);
     const err = isObject(parsed) && isObject(parsed.error) ? parsed.error : {};
-    throw new GraphError("http", "Graph request failed", status, safeCode(err.code));
+    throw new GraphError("http", "Graph request failed", status, safeCode(err.code), retryAfterMs);
   }
 
   private async getJson(tenantId: string, url: string, deadline?: number): Promise<Record<string, unknown>> {
     const res = await this.call(tenantId, "GET", url, undefined, deadline);
-    if (res.status !== 200) this.fail(res.status, res.body);
+    if (res.status !== 200) this.fail(res.status, res.body, res.retryAfterMs);
     const parsed = parseJson(res.body);
     if (!isObject(parsed)) throw new GraphError("protocol", "Graph response was not a JSON object");
     return parsed;
+  }
+
+  /** The address of the next page, or null at the end. Followed only on the Graph host, over HTTPS. */
+  private nextLink(body: Record<string, unknown>): string | null {
+    const next = body["@odata.nextLink"];
+    if (next === undefined || next === null) return null;
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(String(next));
+    } catch {
+      parsed = undefined;
+    }
+    if (!parsed || parsed.origin !== GRAPH_ORIGIN || parsed.username !== "" || parsed.password !== "") {
+      throw new GraphError("protocol", "next link does not point at Microsoft Graph");
+    }
+    return parsed.toString();
+  }
+
+  /**
+   * Reads a collection page by page and stops, without failing, at
+   * opts.maxPages or at the first page that cannot be read: what was read
+   * up to there is returned with `complete: false` (and the error, if that
+   * was why). Null when the very first page is refused with 403: the tenant
+   * has not the licence or the app not the permission. Only a programming
+   * error (a bad tenant ID) is thrown.
+   */
+  private async listPaged(
+    tenantId: string,
+    path: string,
+    opts: PageOptions,
+  ): Promise<Paged<Record<string, unknown>> | null> {
+    const max = Math.max(1, Math.min(opts.maxPages ?? this.maxPages, this.maxPages));
+    const rows: Record<string, unknown>[] = [];
+    let url: string | null = `${GRAPH_BASE}${path}`;
+    for (let page = 0; url !== null; page++) {
+      if (page >= max) return { rows, complete: false };
+      try {
+        const body = await this.getJson(tenantId, url, opts.deadline);
+        if (!Array.isArray(body.value)) throw new GraphError("protocol", "Graph list had no value array");
+        for (const item of body.value) if (isObject(item)) rows.push(item);
+        url = this.nextLink(body);
+      } catch (err) {
+        if (!(err instanceof GraphError) || err.kind === "input") throw err;
+        if (page === 0 && err.kind === "http" && err.status === 403) return null;
+        return { rows, complete: false, error: err };
+      }
+    }
+    return { rows, complete: true };
   }
 
   /** Reads every page of a collection. A next link is followed only on the Graph host, over HTTPS. */
@@ -429,18 +609,9 @@ export class GraphClient {
       const body = await this.getJson(tenantId, url, deadline);
       if (!Array.isArray(body.value)) throw new GraphError("protocol", "Graph list had no value array");
       for (const item of body.value) if (isObject(item)) items.push(item);
-      const next = body["@odata.nextLink"];
-      if (next === undefined || next === null) return items;
-      let parsed: URL | undefined;
-      try {
-        parsed = new URL(String(next));
-      } catch {
-        parsed = undefined;
-      }
-      if (!parsed || parsed.origin !== GRAPH_ORIGIN || parsed.username !== "" || parsed.password !== "") {
-        throw new GraphError("protocol", "next link does not point at Microsoft Graph");
-      }
-      url = parsed.toString();
+      const next = this.nextLink(body);
+      if (next === null) return items;
+      url = next;
     }
   }
 
@@ -551,6 +722,209 @@ export class GraphClient {
     return devices;
   }
 
+  // Reads for account takeover detection ---------------------------------------
+  // All GET. None of them reads a message, an attachment or a file. Endpoint,
+  // field and permission names are from memory (ADR 0010 lists every one).
+
+  /**
+   * Successful sign-ins from `since` on, oldest first, so that a list cut
+   * short at its page limit is a prefix and the caller can carry on from its
+   * last row. Null: the sign-in log cannot be read (403).
+   */
+  async listSignIns(
+    tenantId: string,
+    since: Date,
+    opts: PageOptions & {
+      /**
+       * Only the sign-ins Microsoft rates as at risk or confirmed
+       * compromised NOW. A verdict is often written after the sign-in, so
+       * this is asked over a longer stretch than the cursor's reading. This
+       * list is asked for NEWEST first: it is read again whole each time, not
+       * carried on from, so when it is cut at the page limit what is left
+       * out is the oldest, which earlier readings had the most chances to see.
+       */
+      riskyOnly?: boolean;
+    } = {},
+  ): Promise<Paged<SignIn> | null> {
+    if (Number.isNaN(since.getTime())) throw new GraphError("input", "since is not a time");
+    const filter =
+      `createdDateTime ge ${since.toISOString()} and status/errorCode eq 0` +
+      (opts.riskyOnly ? " and (riskState eq 'atRisk' or riskState eq 'confirmedCompromised')" : "");
+    const page = await this.listPaged(
+      tenantId,
+      `/auditLogs/signIns?$filter=${encodeURIComponent(filter)}&$orderby=${encodeURIComponent(opts.riskyOnly ? "createdDateTime desc" : "createdDateTime asc")}&$top=100`,
+      opts,
+    );
+    if (page === null) return null;
+    const rows: SignIn[] = [];
+    for (const r of page.rows) {
+      const at = timestamp(r.createdDateTime);
+      const status = isObject(r.status) ? r.status : {};
+      // Asked for in the filter, and checked again: a failed sign-in is not a signal.
+      if (typeof r.id !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(r.id) || !isGuid(r.userId) || at === null) continue;
+      if (status.errorCode !== 0) continue;
+      const location = isObject(r.location) ? r.location : {};
+      const country = typeof location.countryOrRegion === "string" ? location.countryOrRegion.trim().toUpperCase() : "";
+      rows.push({
+        id: r.id,
+        userId: r.userId.toLowerCase(),
+        createdDateTime: at,
+        country: /^[A-Z]{2}$/.test(country) ? country : null,
+        city: text(location.city, 128),
+        ipAddress: typeof r.ipAddress === "string" && /^[0-9A-Fa-f.:]{2,45}$/.test(r.ipAddress) ? r.ipAddress : "",
+        appDisplayName: text(r.appDisplayName, 256),
+        riskLevel: typeof r.riskLevelDuringSignIn === "string" ? r.riskLevelDuringSignIn.slice(0, 32) : "",
+        riskState: typeof r.riskState === "string" ? r.riskState.slice(0, 32) : "",
+      });
+    }
+    return { ...page, rows };
+  }
+
+  /**
+   * The inbox rules of one mailbox: names, conditions and actions. Null when
+   * rules cannot be read at all (403); `mailbox: false` when this account
+   * has no mailbox (404).
+   */
+  async listInboxRules(tenantId: string, userId: string, opts: PageOptions = {}): Promise<InboxRules | null> {
+    // The ID becomes part of the path, so it must be exactly a GUID.
+    if (!isGuid(userId)) throw new GraphError("input", "user ID is not a GUID");
+    const page = await this.listPaged(tenantId, `/users/${userId.toLowerCase()}/mailFolders/inbox/messageRules`, opts);
+    if (page === null) return null;
+    if (page.rows.length === 0 && page.error?.kind === "http" && page.error.status === 404) {
+      return { rows: [], complete: true, mailbox: false };
+    }
+    // Every entry of a list is looked at, up to RULE_LIST_MAX; a list longer
+    // than that marks the rule as cut, so it is reported and not passed as clean.
+    let cut = new Set<"recipients" | "conditions">();
+    const addresses = (v: unknown): string[] => {
+      const out: string[] = [];
+      const list = Array.isArray(v) ? v : [];
+      if (list.length > RULE_LIST_MAX) cut.add("recipients");
+      for (const item of list.slice(0, RULE_LIST_MAX)) {
+        const email = isObject(item) && isObject(item.emailAddress) ? item.emailAddress.address : undefined;
+        if (typeof email === "string" && email !== "") out.push(text(email, 320));
+      }
+      return out;
+    };
+    const words = (v: unknown): string[] => {
+      const list = Array.isArray(v) ? v : [];
+      if (list.length > RULE_LIST_MAX) cut.add("conditions");
+      return list
+        .slice(0, RULE_LIST_MAX)
+        .filter((w): w is string => typeof w === "string")
+        .map((w) => text(w, 256).toLowerCase());
+    };
+    // The names and addresses of a condition's list of people ("from", "sent to"), as condition text.
+    const people = (v: unknown): string[] => {
+      const list = Array.isArray(v) ? v : [];
+      if (list.length > RULE_LIST_MAX) cut.add("conditions");
+      const out: string[] = [];
+      for (const item of list.slice(0, RULE_LIST_MAX)) {
+        const who = isObject(item) && isObject(item.emailAddress) ? item.emailAddress : {};
+        for (const part of [who.name, who.address]) {
+          if (typeof part === "string" && part !== "") out.push(text(part, 320).toLowerCase());
+        }
+      }
+      return out;
+    };
+    // A condition that is set: anything but null, false, an empty list or empty text.
+    const isSet = (v: unknown) => !(v === null || v === undefined || v === false || v === "" || (Array.isArray(v) && v.length === 0));
+    const rows: InboxRule[] = [];
+    for (const r of page.rows) {
+      if (typeof r.id !== "string" || r.id === "" || r.id.length > 512) continue;
+      const actions = isObject(r.actions) ? r.actions : {};
+      const conditions = isObject(r.conditions) ? r.conditions : {};
+      cut = new Set();
+      const lists = {
+        forwardTo: addresses(actions.forwardTo),
+        forwardAsAttachmentTo: addresses(actions.forwardAsAttachmentTo),
+        redirectTo: addresses(actions.redirectTo),
+        contains: [
+          ...words(conditions.subjectContains),
+          ...words(conditions.bodyContains),
+          ...words(conditions.bodyOrSubjectContains),
+          ...words(conditions.senderContains),
+          ...words(conditions.headerContains),
+          ...words(conditions.recipientContains),
+        ],
+        people: [...people(conditions.fromAddresses), ...people(conditions.sentToAddresses)],
+      };
+      rows.push({
+        id: r.id,
+        displayName: text(r.displayName, 256),
+        isEnabled: r.isEnabled !== false,
+        ...lists,
+        hasConditions: Object.values(conditions).some(isSet),
+        delete: actions.delete === true,
+        permanentDelete: actions.permanentDelete === true,
+        markAsRead: actions.markAsRead === true,
+        moveToFolder:
+          typeof actions.moveToFolder === "string" && actions.moveToFolder !== "" ? actions.moveToFolder.slice(0, 512) : null,
+        truncated: [...cut].sort(),
+      });
+    }
+    return { ...page, rows, mailbox: true };
+  }
+
+  /** Delegated permission grants (who consented to which application, for which scopes). Null on 403. */
+  async listPermissionGrants(tenantId: string, opts: PageOptions = {}): Promise<Paged<PermissionGrant> | null> {
+    const page = await this.listPaged(tenantId, "/oauth2PermissionGrants?$top=200", opts);
+    if (page === null) return null;
+    const rows: PermissionGrant[] = [];
+    for (const r of page.rows) {
+      if (typeof r.id !== "string" || r.id === "" || r.id.length > 256 || !isGuid(r.clientId)) continue;
+      rows.push({
+        id: r.id,
+        clientId: r.clientId.toLowerCase(),
+        consentType: typeof r.consentType === "string" ? r.consentType.slice(0, 32) : "",
+        principalId: isGuid(r.principalId) ? r.principalId.toLowerCase() : null,
+        scope: typeof r.scope === "string" ? r.scope.slice(0, 4096) : "",
+      });
+    }
+    return { ...page, rows };
+  }
+
+  /** One application's service principal, by object id. Null when it does not exist (404). */
+  async getServicePrincipal(tenantId: string, id: string, opts: CallOptions = {}): Promise<ServicePrincipal | null> {
+    if (!isGuid(id)) throw new GraphError("input", "service principal ID is not a GUID");
+    let r: Record<string, unknown>;
+    try {
+      r = await this.getJson(
+        tenantId,
+        `${GRAPH_BASE}/servicePrincipals/${id.toLowerCase()}?$select=id,appId,appDisplayName,verifiedPublisher,appOwnerOrganizationId`,
+        opts.deadline,
+      );
+    } catch (err) {
+      if (err instanceof GraphError && err.kind === "http" && err.status === 404) return null;
+      throw err;
+    }
+    const publisher = isObject(r.verifiedPublisher) ? r.verifiedPublisher.verifiedPublisherId : undefined;
+    return {
+      id: id.toLowerCase(),
+      appId: isGuid(r.appId) ? r.appId.toLowerCase() : "",
+      appDisplayName: text(r.appDisplayName, 256),
+      verifiedPublisherId: typeof publisher === "string" && publisher !== "" ? publisher.slice(0, 64) : null,
+      appOwnerOrganizationId: isGuid(r.appOwnerOrganizationId) ? r.appOwnerOrganizationId.toLowerCase() : null,
+    };
+  }
+
+  /**
+   * The tenant's verified domain names, lower-cased. Null on 403. A list
+   * that could not be read to its end is an error, never a shorter list:
+   * a missing domain would make the clinic's own addresses look external.
+   */
+  async listVerifiedDomains(tenantId: string, opts: PageOptions = {}): Promise<string[] | null> {
+    const page = await this.listPaged(tenantId, "/domains?$select=id,isVerified", opts);
+    if (page === null) return null;
+    if (page.error) throw page.error;
+    if (!page.complete) throw new GraphError("protocol", "too many pages");
+    const out: string[] = [];
+    for (const r of page.rows) {
+      if (typeof r.id === "string" && r.isVerified === true && /^[A-Za-z0-9.-]{1,253}$/.test(r.id)) out.push(r.id.toLowerCase());
+    }
+    return out;
+  }
+
   // Writes -------------------------------------------------------------------
 
   private async write(
@@ -565,7 +939,7 @@ export class GraphClient {
     if (!isGuid(userId)) throw new GraphError("input", "user ID is not a GUID");
     const url = `${GRAPH_BASE}/users/${userId.toLowerCase()}${suffix}`;
     const res = await this.call(tenantId, method, url, json, deadline);
-    if (res.status < 200 || res.status > 299) this.fail(res.status, res.body);
+    if (res.status < 200 || res.status > 299) this.fail(res.status, res.body, res.retryAfterMs);
   }
 
   /** Invalidates the user's refresh tokens and session cookies. */

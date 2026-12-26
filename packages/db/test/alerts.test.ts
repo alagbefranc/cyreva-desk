@@ -496,6 +496,8 @@ describe("who can see and change alerts", () => {
     expect(fns.rows.every((f) => !f.pub)).toBe(true);
     expect(fns.rows.filter((f) => f.gateway).map((f) => f.name)).toEqual(["gateway_report_alert"]);
     expect(fns.rows.filter((f) => f.app).map((f) => f.name)).toEqual([
+      // Migration 0010: named by the alerts_subject check, which runs as whoever updates an alert.
+      "alert_account_kind_known",
       "alert_dedup_key_ok",
       "alert_detail_ok",
       "alert_kind_ok",

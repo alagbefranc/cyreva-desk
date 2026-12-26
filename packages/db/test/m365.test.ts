@@ -692,6 +692,10 @@ describe("connector role", () => {
        order by 1`,
     );
     expect(r.rows.map((x) => x.name)).toEqual([
+      // Account takeover detection (migration 0010); tested in account-alerts.test.ts.
+      "connector_account_poll_failed",
+      "connector_account_polls_due",
+      "connector_account_signals",
       "connector_claim_commands",
       "connector_command_clinics",
       "connector_command_result",

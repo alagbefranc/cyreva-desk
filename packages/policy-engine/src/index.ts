@@ -68,11 +68,25 @@ export function isAutomatic(requester: Requester): boolean {
 }
 
 /**
- * The only actions detection may ask for, whatever the alert. A rule that
- * reacts to something a device reported must not be able to wipe, delete or
- * touch accounts.
+ * The only action a detection rule about a DEVICE may ask for, whatever the
+ * alert. A rule that reacts to something a device reported must not be able
+ * to wipe, delete or touch accounts.
  */
 export const DETECTION_ACTIONS: ReadonlySet<ActionType> = new Set<ActionType>(["device.isolate"]);
+
+/**
+ * The requester id of the account takeover rules ("detection:account"), and
+ * the only action they may ask for: ending an account's sign-in sessions.
+ * Never a lock, a password reset or anything on a device. The database holds
+ * the same pairing (action_requests_detection_scope, migration 0010).
+ */
+export const ACCOUNT_DETECTION_ID = "account";
+export const ACCOUNT_DETECTION_ACTIONS: ReadonlySet<ActionType> = new Set<ActionType>(["account.revoke_sessions"]);
+
+/** Whether the detection rule family `requesterId` may ask for `action`. One closed list per family. */
+export function detectionMay(requesterId: string, action: ActionType): boolean {
+  return (requesterId === ACCOUNT_DETECTION_ID ? ACCOUNT_DETECTION_ACTIONS : DETECTION_ACTIONS).has(action);
+}
 
 /** A manager's recorded approval of one specific tier 3 action. */
 export interface Approval {
@@ -189,7 +203,7 @@ export function evaluate(req: ActionRequest, ctx: PolicyContext): Decision {
 
   // Detection has a closed list of its own, checked before anything else
   // could let a request through.
-  if (req.requestedBy === "detection" && !DETECTION_ACTIONS.has(action)) {
+  if (req.requestedBy === "detection" && !detectionMay(req.requesterId, action)) {
     return { outcome: "deny", reason: `detection may not request "${action}"` };
   }
 

@@ -10,10 +10,10 @@ manager. See the [design and plan](docs/plans/2026-12-24-cyreva-desk-design.md).
 |---|---|
 | `packages/policy-engine` | The fixed rule engine that decides whether any requested action may run: tiers, approvals, blast-radius limits, kill switch |
 | `packages/db` | Postgres schema, row-level security for tenant isolation, hash-chained audit log, migration runner, development bootstrap |
-| `services/api` | Core API: action requests judged by the policy engine, manager approval, command queue, device list, enrolment tokens, kill switch, autonomy grants, support tickets, alerts and the responder that isolates a device whose decoy was touched |
+| `services/api` | Core API: action requests judged by the policy engine, manager approval, command queue, device list, enrolment tokens, kill switch, autonomy grants, support tickets, alerts and the responder that isolates a device whose decoy was touched and revokes the sessions of a Microsoft 365 account that looks taken over |
 | `services/gateway` | Agent gateway: device enrolment, signed check-ins, tickets opened from a clinic computer and alerts a device reports, backed by Postgres through a role with no table access (Go) |
-| `packages/m365` | Microsoft Graph client for the Microsoft 365 connection: app-only tokens per tenant, paging, throttling, the read calls for sync and three account actions. Written without access to Microsoft's documentation and **never run against real Microsoft 365** |
-| `services/connector` | Worker that syncs each connected clinic's Microsoft 365 accounts and managed devices and carries out queued account commands, through a database role with no table access. Observe mode unless started with `--enforce` |
+| `packages/m365` | Microsoft Graph client for the Microsoft 365 connection: app-only tokens per tenant, paging, throttling, the read calls for sync, three account actions, and the reads and rules of account takeover detection (sign-ins, inbox rules, application consents). Written without access to Microsoft's documentation and **never run against real Microsoft 365** |
+| `services/connector` | Worker that syncs each connected clinic's Microsoft 365 accounts and managed devices carries out queued account commands, and reads each tenant's account takeover signals, through a database role with no table access. Observe mode unless started with `--enforce` (reading signals changes nothing and runs in both modes) |
 | `agent` | Endpoint agent: enrol, store identity, check in, report inventory, carry out a closed list of commands and report each result, open a support ticket, place and watch decoy files and report a touched one as an alert (Go; builds for Windows, macOS, Linux) |
 | `internal/protocol` | Wire types and request signing shared by agent and gateway |
 | `docs/adr` | Architecture decision records |
@@ -59,7 +59,11 @@ once, when migration 0007 is applied, `command.cancelled_by_migration`. For tick
 ticket's text. For alerts: `alert.reported`, `alert.response`,
 `alert.response_result`, `alert.dismissed`, `alert.closed` and
 `isolation_allowlist.changed`, with ids, kind, severity, outcome and counts
-and never what the device wrote in the alert. For the same reason the
+and never what the device wrote in the alert. For account alerts
+(ADR 0010) the same events name the account instead of a device,
+`alert.reported` comes from the connector, and there are
+`account_alerts.capped` (a count) and `account_signals.poll_failed`; none
+holds a rule name, an application name, a place or an address. For the same reason the
 `command.result` entry of an isolation that detection requested holds the
 size of the device's result text (`detail_bytes`) and not the text.
 
@@ -73,7 +77,11 @@ tier 2 actions do not yet lapse when unconfirmed; human sign-in (API callers
 use bearer tokens); the web apps, AI operator, integrations other than
 Microsoft 365, detections other than decoy files (which notice a decoy
 being changed, deleted, renamed or replaced, and **not** one being read or
-copied; see [ADR 0009](docs/adr/0009-alerts-and-decoys.md)) and cloud
+copied; see [ADR 0009](docs/adr/0009-alerts-and-decoys.md)) and the four
+account takeover signals (built against a stand-in for Microsoft Graph and
+never run against a real tenant; see
+[ADR 0010](docs/adr/0010-account-takeover-detection.md)), notifications of
+any kind (an alert left for a person is only in the alert list), and cloud
 infrastructure. For tickets: email
 intake, the tray UI, attachments, SLA timers and alerts, the knowledge base,
 notifications, and replies from staff at a clinic computer; the full list is
@@ -742,6 +750,156 @@ cyreva-agent decoys plant
   of staff can trip; the agent's log says so too (`*** NO DECOY IS WATCHED
   ...`, `*** NO DECOY WHERE STAFF CAN WRITE ...`). Nothing on the platform
   warns about either yet.
+
+### Account takeover detection
+
+Many small-clinic breaches start with a stolen Microsoft 365 account rather
+than malware. For each clinic whose Microsoft 365 link is confirmed, the
+connector makes four readings of the tenant, each on its own five-minute
+schedule (sign-ins by a cursor, the sign-ins Microsoft currently rates
+risky, the inbox rules of 25 mailboxes at a time, and application
+consents), and the database turns what it finds into alerts about an
+account. A reading that fails or is slow waits longer on its own, up to an
+hour between tries; the others go on. The exception is a tenant that
+answers a tenant-wide request (sign-ins, domains, consents) with
+`Retry-After`: the readings not yet made in that poll are skipped and all
+four wait for as long as it asked, up to a day. Decisions, limits and everything that
+still has to be checked against Microsoft's documentation are in
+[ADR 0010](docs/adr/0010-account-takeover-detection.md). **None of it has
+run against a real tenant**: the Graph endpoints, fields and permission
+names are from memory, and the tests run against `FakeGraph`.
+
+Signing a healthy member of staff out by mistake is a real cost, so **one
+heuristic signal is recorded and does not act**. The whole response policy
+is one table (`account_signal_severity` in migration 0010, and the ADR):
+
+| Alert kind | Fires when | Severity alone |
+|---|---|---|
+| `account.risky_signin` | a successful sign-in that Microsoft itself rates risky and has not cleared, including a verdict Microsoft reaches up to 48 hours after the sign-in | critical (confirmed compromised) or high (at risk, level high): **acts**. Medium (at risk, level medium): recorded |
+| `account.inbox_rule` | a new rule that deletes or permanently deletes mail when one of its text conditions (subject, body, sender, header, recipient words) matches a security phrase ("phishing", "security alert", "password reset", ...) as whole words, or the names and addresses of its "from" and "sent to" lists hold one of the phrases of more than one word ("security alert", not "mfa") | high: **acts** |
+| `account.inbox_rule` | a new rule that forwards or redirects outside the tenant's verified domains; a rule that marks mail matching those phrases as read or moves it to a folder (what staff do with one-time codes); a rule that deletes with no condition at all; a rule or rule list too large to read fully | medium: recorded |
+| `account.impossible_travel` | an account with at least 7 days of sign-in history signs in from a country new for it in 30 days, within 2 hours of a sign-in from another country (once per such pair); or signs in again from that country after its sessions were revoked | medium: recorded |
+| `account.app_consent` | a user's new consent of mail or file scopes to an application that has no verified publisher and is not the clinic's own or Microsoft's | medium: recorded |
+
+- **Two different kinds for the same account within 24 hours act**, when
+  the second is a new alert (a repeat of an open alert only counts, and
+  what was already there at the baseline or is only "too large to read"
+  never takes part): the later alert is raised to high and names the other
+  (`correlatedAlertId`). Travel and then a new outside forward signs the
+  account out; either one alone does not. One pair leads to one
+  revocation.
+- **A new country that Microsoft also rates medium is one event, not two.**
+  A medium risky sign-in alert and a travel alert about the same country
+  within the travel window (2 hours) never raise each other, whichever
+  sign-in record carries Microsoft's verdict and whichever is read first:
+  this is what a VPN or a mobile carrier looks like. The consequence: **an
+  intruder whose sign-ins Microsoft rates only medium, all from one new
+  country, is recorded and not signed out** until another kind of signal
+  arrives (an inbox rule, a consent) or Microsoft's verdict becomes high or
+  confirmed compromised. Either of the two still acts beside a rule or a
+  consent alert, and a high or confirmed-compromised verdict acts alone.
+- **No alert at all**: a forward inside the tenant's verified domains, a
+  consent to the clinic's own or a verified publisher's application, an
+  edit of a rule that changes neither where mail goes nor what is hidden (a
+  new name, a colleague added), filing rules ("Coronavirus update",
+  newsletters, the helpdesk's mail), and a rule that deletes everything
+  from a sender whose name or address holds a single word of the phrase
+  list (a museum's `newsletter@mfa.org`, a vendor named "Acme 2FA app
+  offers"). A recipient added or swapped at an
+  outside domain already forwarded to, and a forward whose conditions were
+  all removed so that it covers all mail, are new alerts.
+- A **high or critical** alert asks for `account.revoke_sessions` for that
+  one account, as `detection:account`, through the same decision path as
+  every other action: policy engine, the clinic's autonomy grant (without it
+  the decision is recorded and nothing runs), kill switch, and the limit of
+  5 accounts per clinic per hour. The connector carries it out only when
+  started with `--enforce`; in observe mode the result is `simulated` and
+  the alert stays open. A revocation that failed is asked for once more at
+  the next signal. One that the hourly limit paused is decided afresh, once,
+  at the first signal after that hour has passed. One that the kill switch
+  or shadow mode held back is not asked for again, and the alert stays open
+  for a person.
+- A medium alert is in the alert list and **nothing notifies anyone of it
+  yet**.
+- **An account is never locked automatically**, and **an administrator's
+  account is never acted on automatically**: its alert stays `open` with
+  `escalation: "administrator_account"`, so that an alert cannot be used to
+  cut a clinic off from its own tenant. The same holds for an account no
+  clinic user is linked to (`no_linked_user`, for example a shared mailbox).
+  Nothing notifies anyone of such an alert yet; it is in the alert list.
+- Revoking sessions signs the intruder out. It does **not** change the
+  password, delete the rule or remove the consent: a person does that.
+- What was already there when detection first read a mailbox to its end, or
+  the tenant's consents (old forwarding rules, old consents), is reported
+  once at `medium` and leads to nothing. Sign-ins from before monitoring
+  began are never asked for.
+- What is on record when a signal cannot be raised or read: high and
+  critical alerts have their own hourly allowance, a sign-in signal over the
+  allowance waits and is raised at a later poll, sign-ins that an outage of
+  more than 7 days left unread are recorded as a gap (`signInsGap`, and the
+  audit log), and a mailbox whose rules were not read to the end is counted
+  (`inboxRulesPartialMailboxes`) and not treated as read. **Not every
+  signal leaves a trace** (the ADR's known limits list them): a sign-in
+  that Microsoft writes to its log more than two hours late and does not
+  rate risky is never read, and nothing records that. Rules beyond the
+  first 10 pages of a mailbox, or beyond the 50 handed over from one
+  mailbox, are not judged; all that is on record is that the mailbox was
+  not read to its end.
+- **Mail is never read.** For inbox rules the connector asks for the rules'
+  names, conditions and actions and nothing else; the alert keeps the
+  domains mail is sent to and which of our words matched, not addresses and
+  not the rule's conditions. Rule names, application names and places are
+  text the tenant, or an intruder, wrote: the API returns them marked
+  `untrusted`, and they are in no log line and no audit entry. Text that
+  cannot be stored (half an emoji at the end of a name) is cleaned or left
+  out; it does not stop the clinic's detection.
+- Country comes from the IP address, so a VPN can look like travel; that is
+  why travel alone is recorded and not acted on, also when Microsoft rates
+  a sign-in from that country within two hours of it medium. The travel
+  rule sees only an overlap at the
+  first use of a country: a first sign-in from a new country more than two
+  hours away from any other sign-in raises nothing, and the country then
+  counts as known.
+
+```sh
+A=http://127.0.0.1:8080/v1/clinics/$CLINIC_ID
+
+# by a technician: let account.revoke_sessions run automatically for this clinic
+curl -X PUT -H "Authorization: Bearer $TECH_TOKEN" -H 'content-type: application/json' \
+  -d '{"granted":true}' $A/autonomy/account.revoke_sessions
+
+# account alerts are in the same list as device alerts; filter by account
+curl -H "Authorization: Bearer $TOKEN" "$A/alerts?status=open"
+curl -H "Authorization: Bearer $TOKEN" "$A/alerts?accountId=$ACCOUNT_ID"
+
+# where each of the four readings stands for this clinic (a tenant without the
+# licence or the permission shows "unavailable"), each one's failures and next
+# time, how far sign-ins are read and any stretch that never was
+curl -H "Authorization: Bearer $TOKEN" $A/account-detection
+```
+
+The connector asks the database every 15 seconds which clinics are due
+(`CONNECTOR_SIGNAL_INTERVAL_SECONDS`); how often one clinic is read, the
+travel window, the days of history travel needs and the hourly limits on new
+alerts (20 per clinic and 5 per account for high and critical alerts, and
+the same again for the others) are in `platform_settings`. A tenant that
+throttles a tenant-wide request is left alone for at least as long as it
+asked, and a tenant that
+does not answer costs the other clinics nothing but one of four places for
+thirty seconds. Within one clinic, an error in one reading does not stop the
+other readings, and one mailbox that refuses, fails, hangs or is slow does
+not stop the other mailboxes: it has three seconds of the nine that inbox
+rules get in a poll, and a mailbox that failed, hung or was slow goes to
+the back of the queue. A mailbox that answers 429 with `Retry-After` on its
+rules is left alone for the time it named, an hour at most, and nothing
+else waits for it: the other mailboxes and the consents are read in the
+same poll. Only a `Retry-After` on a request about the whole tenant
+(sign-ins, domains, consents) stops the readings not yet made in that poll
+and makes all four wait.
+
+The application needs further read permissions in each tenant (listed in the
+ADR, from memory), so the administrator of a clinic that is already
+connected has to consent again; until then the signals show `unavailable`.
 
 ### Agent files
 

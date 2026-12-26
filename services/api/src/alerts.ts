@@ -1,20 +1,24 @@
 /**
- * Alerts: what a device reported (through the gateway), the routes to read,
- * dismiss and close them, the clinic's care-safe allow-list, and the
- * responder that answers an alert by the one fixed rule.
+ * Alerts: what a device reported (through the gateway) or the connector read
+ * about a Microsoft 365 account, the routes to read, dismiss and close them,
+ * the clinic's care-safe allow-list, and the responder that answers an alert
+ * by the fixed rule.
  *
  * An alert's detail and dedup key are untrusted. A compromised device chooses
- * them. In this file they are read from the database and returned, marked,
- * and nothing else: no branch depends on them, they are never a parameter of
- * an action, and they never reach a log line or the audit log. They may hold
- * file paths and user names.
+ * them; in an account alert they hold what the tenant, or whoever took an
+ * account over, wrote: a rule's name, an application's name, a place. In this
+ * file they are read from the database and returned, marked, and nothing
+ * else: no branch depends on them, they are never a parameter of an action,
+ * and they never reach a log line or the audit log. They may hold file paths
+ * and user names.
  *
  * What an alert leads to is decided from its kind and severity alone
- * (alert_response_action, migration 0009), the action targets the device that
- * reported the alert and no other, and the request goes through the same
- * decision path as every other action (`requestAction` in app.ts): policy
- * engine, autonomy, blast radius, kill switch. No route here creates,
- * approves or changes an action request.
+ * (alert_response_action, migrations 0009 and 0010). The action targets the
+ * device that reported the alert, or the user the alert's account is linked
+ * to, and no other, and the request goes through the same decision path as
+ * every other action (`requestAction` in app.ts): policy engine, autonomy,
+ * blast radius, kill switch. No route here creates, approves or changes an
+ * action request.
  */
 import { isIP } from "node:net";
 import type { FastifyBaseLogger, FastifyInstance, FastifyRequest } from "fastify";
@@ -62,6 +66,11 @@ const ROW_LOCK_TIMEOUT_MS = 1000;
 
 /** The principal the responder acts as. Not a person, not the AI operator, and it holds no token. */
 export const DETECTION: { kind: "detection"; id: string } = { kind: "detection", id: "decoy" };
+/**
+ * The principal the account takeover rules act as. The policy engine and the
+ * database let it ask for account.revoke_sessions and nothing else.
+ */
+export const DETECTION_ACCOUNT: { kind: "detection"; id: string } = { kind: "detection", id: "account" };
 
 /** Marks a route whose rows carry what a device reported; see the error handler in app.ts. */
 const config = { alertDetail: true };
@@ -151,7 +160,14 @@ export function allowEntryProblem(entry: string): string | null {
 
 interface AlertRow {
   id: string;
-  device_id: string;
+  device_id: string | null;
+  account_id: string | null;
+  signal_at: Date | null;
+  escalation: string | null;
+  correlated_alert_id: string | null;
+  account_upn: string | null;
+  account_name: string | null;
+  account_is_admin: boolean | null;
   kind: string;
   severity: string;
   detail: Record<string, string>;
@@ -171,7 +187,7 @@ interface AlertRow {
   resolved_at: Date | null;
   created_at: Date;
   updated_at: Date;
-  device_isolated: boolean;
+  device_isolated: boolean | null;
 }
 
 /**
@@ -179,10 +195,13 @@ interface AlertRow {
  * it is now. `contained` records that the device once reported its isolation
  * done; a person may have released it since.
  */
-const ALERT_COLUMNS = `id, device_id, kind, severity, detail, last_detail, dedup_key, report_count, last_reported_at, status,
+const ALERT_COLUMNS = `id, device_id, account_id, signal_at, escalation, correlated_alert_id, kind, severity, detail, last_detail, dedup_key, report_count, last_reported_at, status,
   action_request_id, response_outcome, response_reason, responded_at, response_result, response_result_at,
   resolution_reason, resolved_by, resolved_at, created_at, updated_at,
-  (select d.isolated from devices d where d.id = alerts.device_id and d.clinic_id = alerts.clinic_id) as device_isolated`;
+  (select d.isolated from devices d where d.id = alerts.device_id and d.clinic_id = alerts.clinic_id) as device_isolated,
+  (select a.user_principal_name from identity_accounts a where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id) as account_upn,
+  (select a.display_name from identity_accounts a where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id) as account_name,
+  (select a.is_admin from identity_accounts a where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id) as account_is_admin`;
 
 /**
  * An alert as the API returns it. Three members hold what the device chose
@@ -192,11 +211,29 @@ const ALERT_COLUMNS = `id, device_id, kind, severity, detail, last_detail, dedup
  * response) is set by the platform or validated against a fixed list. The
  * kind and the severity are still the device's claim: they pick the fixed
  * rule and nothing more.
+ *
+ * An alert is about a device (deviceId, deviceIsolated) or about a Microsoft
+ * 365 account (accountId, account, isAdmin, signalAt, escalation); the other
+ * group is null. `account` holds the account's sign-in name and display name
+ * as the tenant's directory gave them: tenant-written text, so marked.
+ * `escalation` says why an account alert was left to a person with nothing
+ * requested (administrator_account, no_linked_user, account_removed).
+ * `correlatedAlertId` is the other alert of the same account, of a different
+ * kind, that raised this one to high (ADR 0010, "Correlation"); null otherwise.
  */
 function alertJson(a: AlertRow) {
   return {
     id: a.id,
     deviceId: a.device_id,
+    accountId: a.account_id,
+    account:
+      a.account_id === null
+        ? null
+        : { untrusted: true as const, fields: { userPrincipalName: a.account_upn ?? "", displayName: a.account_name ?? "" } },
+    isAdmin: a.account_id === null ? null : a.account_is_admin,
+    signalAt: a.signal_at,
+    escalation: a.escalation,
+    correlatedAlertId: a.correlated_alert_id,
     kind: a.kind,
     severity: a.severity,
     status: a.status,
@@ -273,6 +310,7 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
             severity: { type: "string", enum: SEVERITIES },
             kind: { type: "string", pattern: "^[a-z][a-z0-9_.]{0,63}$" },
             deviceId: { type: "string", maxLength: 36 },
+            accountId: { type: "string", maxLength: 36 },
             limit: { type: "string", pattern: "^[0-9]{1,3}$" },
           },
         },
@@ -281,6 +319,7 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
     async (req, reply) => {
       const f = req.query as Record<string, string | undefined>;
       if (f.deviceId !== undefined && !UUID.test(f.deviceId)) throw httpError(400, "deviceId must be a device id");
+      if (f.accountId !== undefined && !UUID.test(f.accountId)) throw httpError(400, "accountId must be an identity account id");
       const limit = Math.min(Math.max(Number(f.limit ?? 50), 1), 100);
       const out = await inClinic(req, async (c, clinic) => {
         const where = ["clinic_id = $1"];
@@ -293,6 +332,7 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
         if (f.severity) add("severity = ?", f.severity);
         if (f.kind) add("kind = ?", f.kind);
         if (f.deviceId) add("device_id = ?", f.deviceId);
+        if (f.accountId) add("account_id = ?", f.accountId);
         params.push(limit);
         const r = await c.query<AlertRow>(
           `select ${ALERT_COLUMNS} from alerts where ${where.join(" and ")}
@@ -403,7 +443,7 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
               // The reason is a person's text: its length, not its words.
               await audit(c, clinic.id, actorOf(p), event, {
                 alert_id: id,
-                device_id: before.device_id,
+                ...(before.account_id === null ? { device_id: before.device_id } : { account_id: before.account_id }),
                 kind: before.kind,
                 severity: before.severity,
                 from: before.status,
@@ -427,6 +467,101 @@ export function registerAlertRoutes(app: FastifyInstance, ctx: AlertContext): vo
       },
     );
   }
+
+  // Where the reading of the clinic's Microsoft 365 tenant stands ---------------------------------
+  // States and times only: which of the four readings can be made, when each
+  // was last made and is due again, how far sign-ins are read, and what was
+  // NOT read (a stretch of sign-ins skipped after a long outage, mailboxes
+  // whose rule list is longer than a reading). Nothing that was read.
+
+  app.get("/v1/clinics/:clinicId/account-detection", async (req, reply) => {
+    const out = await inClinic(req, async (c, clinic) => {
+      const row = (
+        await c.query<{
+          signins_state: string;
+          risk_state: string;
+          rules_state: string;
+          grants_state: string;
+          signins_failures: number;
+          risk_failures: number;
+          rules_failures: number;
+          grants_failures: number;
+          signins_next_at: Date;
+          risk_next_at: Date;
+          rules_next_at: Date;
+          grants_next_at: Date;
+          signins_error: string | null;
+          risk_error: string | null;
+          rules_error: string | null;
+          grants_error: string | null;
+          signins_start: Date;
+          signins_after: Date;
+          signins_caught_up: boolean;
+          signins_gap_from: Date | null;
+          signins_gap_to: Date | null;
+          signins_gap_at: Date | null;
+          rules_partial: number;
+          grants_baselined_at: Date | null;
+          last_poll_at: Date | null;
+          next_poll_at: Date;
+          failures: number;
+          last_error: string | null;
+        }>(
+          `select k.signins_state, k.risk_state, k.rules_state, k.grants_state,
+                  k.signins_failures, k.risk_failures, k.rules_failures, k.grants_failures,
+                  k.signins_next_at, k.risk_next_at, k.rules_next_at, k.grants_next_at,
+                  k.signins_error, k.risk_error, k.rules_error, k.grants_error,
+                  k.signins_start, k.signins_after, k.signins_caught_up,
+                  k.signins_gap_from, k.signins_gap_to, k.signins_gap_at, k.rules_partial,
+                  k.grants_baselined_at, k.last_poll_at, k.next_poll_at, k.failures, k.last_error
+           from account_signal_cursors k
+           join integrations i on i.id = k.integration_id and i.clinic_id = k.clinic_id
+           where k.clinic_id = $1 and i.kind = 'microsoft365' and i.status in ('connected', 'error')
+             and i.tenant_id = k.tenant_id`,
+          [clinic.id],
+        )
+      ).rows[0];
+      if (!row) return { status: 200, body: { monitored: false } };
+      // Each reading's own schedule. The errors are written by the connector's
+      // own code: a status and Graph's short error code.
+      const reading = (failures: number, nextAt: Date, error: string | null) => ({ failures, nextAt, lastError: error });
+      return {
+        status: 200,
+        body: {
+          monitored: true,
+          signals: {
+            signIns: row.signins_state,
+            signInRisk: row.risk_state,
+            inboxRules: row.rules_state,
+            appConsents: row.grants_state,
+          },
+          readings: {
+            signIns: reading(row.signins_failures, row.signins_next_at, row.signins_error),
+            signInRisk: reading(row.risk_failures, row.risk_next_at, row.risk_error),
+            inboxRules: reading(row.rules_failures, row.rules_next_at, row.rules_error),
+            appConsents: reading(row.grants_failures, row.grants_next_at, row.grants_error),
+          },
+          monitoredSince: row.signins_start,
+          signInsReadTo: row.signins_after,
+          signInsCaughtUp: row.signins_caught_up,
+          // The last stretch of sign-ins that was never read (an outage longer than is read back), or null.
+          signInsGap:
+            row.signins_gap_from === null
+              ? null
+              : { from: row.signins_gap_from, to: row.signins_gap_to, recordedAt: row.signins_gap_at },
+          // Mailboxes with more rules than one reading gets through: their later rules are not looked at.
+          inboxRulesPartialMailboxes: row.rules_partial,
+          appConsentsBaselinedAt: row.grants_baselined_at,
+          lastPollAt: row.last_poll_at,
+          nextPollAt: row.next_poll_at,
+          // A poll that could store nothing at all (no token, the administrators unreadable).
+          failures: row.failures,
+          lastError: row.last_error,
+        },
+      };
+    });
+    return reply.status(out.status).send(out.body);
+  });
 
   // The clinic's care-safe allow-list ---------------------------------------------------------
   // What an isolated device of this clinic may still reach. The responder
@@ -555,6 +690,14 @@ interface ResponderDeps {
 const JOINED_UNDER_WAY = "this device is already being isolated for an earlier alert";
 const JOINED_ISOLATED = "this device is already isolated for an earlier alert";
 const NO_ALLOW_LIST = "the clinic has no care-safe allow-list on record: no isolation was requested";
+const REVOKE_UNDER_WAY = "this account's sessions are already being revoked for an earlier alert";
+const REVOKE_DONE = "this account's sessions were revoked for an earlier alert, after this alert's signal";
+const ESCALATED = {
+  administrator_account:
+    "the account holds a privileged directory role: nothing is done to an administrator's account automatically",
+  no_linked_user: "the account is not linked to a user of the clinic: no action can be requested for it",
+  account_removed: "the account is no longer in the clinic's directory: no action was requested",
+} as const;
 
 /**
  * Answers open alerts by the fixed rule.
@@ -630,26 +773,25 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
         await c.query("select 1 from clinics where id = $1 for share", [clinic.id]);
         const alert = (
           await c.query<{
-            device_id: string;
+            device_id: string | null;
+            account_id: string | null;
             kind: string;
             severity: string;
             status: string;
             response_outcome: string | null;
             action: string | null;
           }>(
-            `select device_id::text as device_id, kind, severity, status, response_outcome,
+            `select device_id::text as device_id, account_id::text as account_id, kind, severity, status, response_outcome,
                     alert_response_action(kind, severity) as action
              from alerts where id = $1 and clinic_id = $2 for update`,
             [id, clinic.id],
           )
         ).rows[0];
         // Answered meanwhile, ended by a person, or nothing is due: leave it.
-        if (!alert || alert.status !== "open" || alert.response_outcome !== null || alert.action !== "device.isolate") {
+        if (!alert || alert.status !== "open" || alert.response_outcome !== null || alert.action === null) {
           return { status: 200, body: null };
         }
-        // The target is the device that reported the alert. It is read from
-        // the alert's own row, never from anything the device wrote.
-        const deviceId = alert.device_id;
+        const who = alert.account_id === null ? DETECTION : DETECTION_ACCOUNT;
 
         const record = async (
           outcome: string,
@@ -657,15 +799,16 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
           actionRequestId: string | null,
           status: "open" | "responding" | "contained",
           queued: boolean,
+          escalation: keyof typeof ESCALATED | null = null,
         ) => {
           await c.query(
             `update alerts set action_request_id = $2, response_outcome = $3, response_reason = $4, status = $5
              where id = $1`,
             [id, actionRequestId, outcome, reason, status],
           );
-          await audit(c, clinic.id, `${DETECTION.kind}:${DETECTION.id}`, "alert.response", {
+          await audit(c, clinic.id, `${who.kind}:${who.id}`, "alert.response", {
             alert_id: id,
-            device_id: deviceId,
+            ...(alert.account_id === null ? { device_id: alert.device_id } : { account_id: alert.account_id }),
             kind: alert.kind,
             severity: alert.severity,
             outcome,
@@ -673,9 +816,22 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
             action_request_id: actionRequestId,
             status,
             queued,
+            ...(escalation === null ? {} : { escalation }),
           });
           result = { clinicId, alertId: id, outcome, actionRequestId, queued };
         };
+
+        if (alert.account_id !== null) {
+          // The rule names one action for an account alert, and this is the
+          // only place that asks for it.
+          if (alert.action !== "account.revoke_sessions") return { status: 200, body: null };
+          await respondAccount(c, clinic, id, alert.account_id, record);
+          return { status: 200, body: null };
+        }
+        if (alert.action !== "device.isolate" || alert.device_id === null) return { status: 200, body: null };
+        // The target is the device that reported the alert. It is read from
+        // the alert's own row, never from anything the device wrote.
+        const deviceId = alert.device_id;
 
         // A release of this device that is on its way (queued, sent or
         // delivered, no result yet) lifts whatever isolation comes before it
@@ -788,6 +944,105 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
       { decisionLock: true, ...(options.pool ? { from: options.pool } : {}) },
     );
     return result;
+  }
+
+  /**
+   * An account alert's turn, inside `respond`'s transaction and locks.
+   *
+   * The target is the clinic user the alert's account is linked to, read
+   * from the platform's own rows (the alert's account_id, the sync's link),
+   * never from anything in the alert's detail. The one action asked for is
+   * account.revoke_sessions; an account is never locked from here.
+   *
+   * Never an administrator's account: the alert is recorded as escalated,
+   * stays open for a person, and no request is made, so an alert, true or
+   * forged, cannot be used to work against the people who could repair the
+   * clinic's tenant. The same holds for an account no user is linked to (an
+   * account action targets a user) and for one that has left the directory.
+   * The database refuses to tie an alert to a revocation of such an account
+   * as well (alerts_before_update, migration 0010).
+   *
+   * One revocation per incident: while a revocation requested for an
+   * earlier alert of the same account is queued and not yet started, or was
+   * started (or done) late enough after this alert's signal to cover it
+   * (account_revocation_covers), this alert joins it. A revocation is a
+   * moment, not a state: a sign-in after it is not covered, and gets a fresh
+   * request.
+   */
+  async function respondAccount(
+    c: pg.PoolClient,
+    clinic: { id: string; ai_kill_switch: boolean },
+    id: string,
+    accountId: string,
+    record: (
+      outcome: string,
+      reason: string,
+      actionRequestId: string | null,
+      status: "open" | "responding" | "contained",
+      queued: boolean,
+      escalation?: keyof typeof ESCALATED | null,
+    ) => Promise<void>,
+  ): Promise<void> {
+    const account = (
+      await c.query<{ user_id: string | null; is_admin: boolean; removed: boolean }>(
+        `select user_id::text as user_id, is_admin, removed_at is not null as removed
+         from identity_accounts where id = $1 and clinic_id = $2`,
+        [accountId, clinic.id],
+      )
+    ).rows[0];
+    const escalation: keyof typeof ESCALATED | null =
+      !account || account.removed
+        ? "account_removed"
+        : account.is_admin
+          ? "administrator_account"
+          : account.user_id === null
+            ? "no_linked_user"
+            : null;
+    if (escalation !== null) {
+      await record("not_requested", ESCALATED[escalation], null, "open", false, escalation);
+      return;
+    }
+    const userId = account!.user_id!;
+
+    const earlier = (
+      await c.query<{ id: string; status: string; command_status: string | null; result: string | null; covers: boolean }>(
+        `select ar.id, ar.status, cmd.status as command_status, cmd.result_status as result,
+                case when cmd.started_at is null then cmd.result_status is null
+                     else account_revocation_covers(this.signal_at, cmd.started_at) end as covers
+         from alerts this
+         join alerts a2 on a2.clinic_id = this.clinic_id and a2.account_id = this.account_id and a2.id <> this.id
+         join action_requests ar on ar.id = a2.action_request_id and ar.clinic_id = a2.clinic_id
+         left join lateral (
+           select k.status, k.result_status, k.started_at from commands k
+           where k.action_request_id = ar.id and k.clinic_id = ar.clinic_id and k.target_kind = 'account'
+           order by k.created_at, k.id limit 1) cmd on true
+         where this.id = $1 and this.clinic_id = $2
+           and ar.requested_by = 'detection' and ar.action = 'account.revoke_sessions'
+           and ar.target_id = $3 and ar.status in ('dispatched', 'completed')
+         order by ar.created_at desc, ar.id desc limit 1`,
+        [id, clinic.id, userId],
+      )
+    ).rows[0];
+    if (earlier && earlier.covers && earlier.status === "dispatched" && earlier.result === null && earlier.command_status !== null && earlier.command_status !== "cancelled") {
+      await record("joined", REVOKE_UNDER_WAY, earlier.id, "responding", false);
+      return;
+    }
+    if (earlier && earlier.covers && earlier.status === "completed" && earlier.result === "succeeded") {
+      await record("joined", REVOKE_DONE, earlier.id, "contained", false);
+      return;
+    }
+
+    // The same path as POST /actions, as "detection:account".
+    const r = await requestAction(
+      c,
+      clinic,
+      DETECTION_ACCOUNT,
+      { action: "account.revoke_sessions", targetId: userId, params: {} },
+      { alert_id: id },
+    );
+    if (!r.found) throw new Error("the alert's account is not linked to a user of its clinic");
+    const queued = r.status === "dispatched";
+    await record(r.decision.outcome, r.decision.reason, r.id, queued ? "responding" : "open", queued);
   }
 
   async function respondClinic(clinicId: string): Promise<AlertResponse[]> {
