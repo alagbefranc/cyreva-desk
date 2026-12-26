@@ -14,6 +14,7 @@ import type { FastifyInstance } from "fastify";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.ts";
+import { operatorOnByDefault } from "./operator-fixture.ts";
 import { pathOnly, requestLogOptions } from "../src/logging.ts";
 import { FRAGMENT_SCRIPT, displayName, gate, newConfirmationCode, windowLimiter } from "../src/m365.ts";
 import { ProxyConfigError, fastifyCompile, trustProxyFromEnv, trustProxyWarning } from "../src/proxy.ts";
@@ -268,6 +269,7 @@ beforeAll(async () => {
   const setup = new pg.Client({ connectionString: url.toString() });
   await setup.connect();
   await migrate(setup);
+  await operatorOnByDefault(setup);
   await setup.end();
   pool = new pg.Pool({ connectionString: url.toString(), max: 5 });
   fake = new FakeGraph();
@@ -1788,7 +1790,7 @@ describe("status, lists and disconnect", () => {
     expect(signed.confirmation).toEqual({ expiresAt: expect.any(String), attemptsLeft: 5 });
     expect(JSON.stringify(signed)).not.toContain(codeOn(v.body)!.slice(0, 4));
     expect((await confirmCode(c, codeOn(v.body)!)).statusCode).toBe(200);
-    const s = (await call(t.ai, "GET", base(c))).json().integration;
+    const s = (await call(t.tech, "GET", base(c))).json().integration;
     expect(s).toMatchObject({ kind: "microsoft365", status: "connected", tenantId: c.tenant, pendingTenantId: null, lastSyncAt: null, lastError: null, confirmation: null });
     expect(s.verifiedAt).not.toBeNull();
     expect(Object.keys(s).sort()).toEqual([
@@ -1810,7 +1812,7 @@ describe("status, lists and disconnect", () => {
       "displayName", "enabled", "externalId", "id", "isAdmin", "lastSignInAt", "mfaRegistered", "provider",
       "removedAt", "syncedAt", "userId", "userPrincipalName", "userType",
     ]);
-    const devices = (await call(t.ai, "GET", `/v1/clinics/${a.id}/managed-devices`)).json().devices;
+    const devices = (await call(t.tech, "GET", `/v1/clinics/${a.id}/managed-devices`)).json().devices;
     expect(devices.map((x: { name: string }) => x.name)).toEqual(["PC-A"]);
 
     // Clinic B's manager: own data only, and no way into A's.
@@ -1918,16 +1920,8 @@ describe("account commands", () => {
     expect(await q("select 1 from commands where clinic_id = $1", [a.id])).toEqual([]);
   });
 
-  it("the clinic kill switch cancels a queued AI account command", async () => {
-    const c = await newClinic();
-    const user = await id("insert into users (clinic_id, email, display_name, role) values ($1, 'sara@c.test', 'Sara', 'staff') returning id", [c.id]);
-    expect((await call(t.tech, "PUT", `/v1/clinics/${c.id}/autonomy/account.lock`, { granted: true })).statusCode).toBe(200);
-    const r = await call(t.ai, "POST", `/v1/clinics/${c.id}/actions`, { action: "account.lock", targetId: user });
-    expect(r.json().outcome).toBe("execute");
-    const k = await call(c.mgr, "PUT", `/v1/clinics/${c.id}/ai-kill-switch`, { on: true });
-    expect(k.json()).toEqual({ on: true, cancelledCommands: 1 });
-    expect(await q("select status from commands where action_request_id = $1", [r.json().id])).toEqual([{ status: "cancelled" }]);
-  });
+  // That the clinic kill switch cancels a queued account command of the AI operator is shown in
+  // operator.test.ts: since ADR 0011 the operator can ask for one only for an account alert.
 });
 
 describe("server configuration", { timeout: 30_000 }, () => {

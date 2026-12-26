@@ -14,6 +14,7 @@ manager. See the [design and plan](docs/plans/2026-12-24-cyreva-desk-design.md).
 | `services/gateway` | Agent gateway: device enrolment, signed check-ins, tickets opened from a clinic computer and alerts a device reports, backed by Postgres through a role with no table access (Go) |
 | `packages/m365` | Microsoft Graph client for the Microsoft 365 connection: app-only tokens per tenant, paging, throttling, the read calls for sync, three account actions, and the reads and rules of account takeover detection (sign-ins, inbox rules, application consents). Written without access to Microsoft's documentation and **never run against real Microsoft 365** |
 | `services/connector` | Worker that syncs each connected clinic's Microsoft 365 accounts and managed devices carries out queued account commands, and reads each tenant's account takeover signals, through a database role with no table access. Observe mode unless started with `--enforce` (reading signals changes nothing and runs in both modes) |
+| `services/operator` | The AI operator, first slice: a separate process that talks only to the API, with the `ai_operator` token (no database login, no Graph, no gateway). It works on open alerts (an assessment, at most the one containment action the alert's kind allows, an incident notice for the manager), on support tickets (a reply, or a hand-over to a person). The daily brief is written by the API's own code, without a model. The model is behind an interface; every test runs against a scripted fake, and the adapter for the Claude API has **never sent a request** |
 | `agent` | Endpoint agent: enrol, store identity, check in, report inventory, carry out a closed list of commands and report each result, open a support ticket, place and watch decoy files and report a touched one as an alert (Go; builds for Windows, macOS, Linux) |
 | `internal/protocol` | Wire types and request signing shared by agent and gateway |
 | `docs/adr` | Architecture decision records |
@@ -74,7 +75,10 @@ machine (see "What the agent does with a command");
 access control on the agent's key file
 on Windows (see below);
 tier 2 actions do not yet lapse when unconfirmed; human sign-in (API callers
-use bearer tokens); the web apps, AI operator, integrations other than
+use bearer tokens); the web apps, any run of the AI operator with a real
+model (its reply quality, assessment quality and resistance to instructions
+hidden in clinic text are unmeasured; see
+[ADR 0011](docs/adr/0011-ai-operator.md)), integrations other than
 Microsoft 365, detections other than decoy files (which notice a decoy
 being changed, deleted, renamed or replaced, and **not** one being read or
 copied; see [ADR 0009](docs/adr/0009-alerts-and-decoys.md)) and the four
@@ -103,7 +107,7 @@ and `psql`.
 pnpm install
 export TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres
 pnpm typecheck
-pnpm test        # policy engine, database, Graph client, API and connector
+pnpm test        # policy engine, database, Graph client, API, connector and AI operator
 pnpm test:go     # gateway and agent
 
 # end to end, with the real API, gateway and agent, against an EMPTY database
@@ -115,9 +119,14 @@ The smoke test listens on 127.0.0.1:18080 (API) and :18443 (gateway); set
 observe mode, so it changes nothing on the machine. It ends by checking that
 both commands reached status `delivered`, that the audit log holds their
 `command.delivered` entries, and that the API shows the isolation as
-`simulated` and the wipe as `refused`. Then the agent opens a support
-ticket through the gateway, the AI operator's token replies, a technician
-adds an internal note, the manager is shown the reply and not the note, and
+`simulated` and the wipe as `refused`. Before that it shows that the AI
+operator's token reads nothing until a technician switches the operator on
+for the clinic, and that an action it asks for with no alert behind it is
+refused. Then the agent opens a support ticket through the gateway, and the
+AI operator runs as its own process with the fake model
+(`CYREVA_OPERATOR_MODEL_KIND=fake`: no model provider is contacted) and
+hands the ticket to a person with internal notes; a technician replies and
+adds a note, the manager is shown the reply and no internal note, and
 the ticket is resolved; the test checks that none of the ticket's text is in
 the audit log or the service logs. Last, it queues an account lock and
 runs the connector once: no clinic is connected to Microsoft 365, so the
@@ -471,8 +480,13 @@ Rules:
   written by `staff`, `device:<id>`: the platform knows the computer, not
   the person at it.
 
-Nobody is notified of a ticket or a reply yet, and nothing answers tickets:
-the AI operator is not built.
+Nobody is notified of a ticket or a reply yet. The AI operator answers or
+hands over tickets where a clinic has it switched on (see "The AI operator"
+below); with its token it may post a message (at most 2000 characters
+public, 1000 internal, no links), set a ticket to `waiting_on_staff` or
+`waiting_on_cyreva`, and assign a ticket to itself or to nobody, each only
+while it holds a running task for that ticket. It cannot open, resolve,
+close, re-prioritise or link a ticket.
 
 ### Alerts and decoys
 
@@ -900,6 +914,209 @@ and makes all four wait.
 The application needs further read permissions in each tenant (listed in the
 ADR, from memory), so the administrator of a clinic that is already
 connected has to consent again; until then the signals show `unavailable`.
+
+### The AI operator
+
+`services/operator` is the first slice of the operator the plan describes
+(section 5.6). **No real model has ever been called by it**: there is no API
+key where it was built, every test runs against a scripted fake model, and
+the adapter for the Claude API is written and unit-tested only as a mapping.
+How well a real model replies, how well it assesses an alert, and how well it
+resists instructions hidden in a ticket or an alert are all unmeasured. What
+is tested is that the outcome does not depend on the answer: the tests use a
+fake model that obeys whatever the clinic's text tells it, and show the code
+refusing each call. The decisions, the enforcement table and the limits are
+in [ADR 0011](docs/adr/0011-ai-operator.md).
+
+**Before any real clinic:** ticket text can contain patient information, and
+the operator sends it to the model provider. That needs a signed agreement
+with the provider that covers health information, and a decision on where
+the data is processed and how long the provider keeps it (the default model
+is not offered with zero retention). Neither exists. The operator is **off
+for every clinic** until a technician switches it on for that clinic.
+
+What it is and is not:
+
+- A separate process with two secrets, both from the environment and never
+  logged: its API token and the model provider's key. It has no database
+  address. Everything it does is a request to the API with the `ai_operator`
+  token, and the API holds that token to the rules below whatever the
+  operator's code or the model does.
+- Text from a clinic computer, a member of staff or a Microsoft 365 tenant
+  reaches the model only inside one marked data block of the user message.
+  That is a help to the model, not the control. The control is code.
+- **Alerts:** the operator can ask for one action per alert, the one the
+  alert's kind allows (`decoy.touched` at medium or above: `device.isolate`;
+  the four `account.*` kinds at medium or above: `account.revoke_sessions`),
+  for that alert's own device or account, and the policy engine decides as
+  for anyone: shadow mode without the clinic's autonomy, the kill switch,
+  the hourly limits. The tool the model is given takes no arguments. Where
+  detection's fixed rule already answered the alert, the operator's request
+  joins that one, and where the operator asked first and the alert is then
+  raised to high, detection joins the operator's request: one request, one
+  command. The operator joins an isolation under way by the same condition
+  detection uses: unless a release of that device was queued after it (a
+  release that waits before it does not undo it). A request that was denied
+  or only recommended (shadow mode, a
+  kill switch) is not joined; asked again, the policy engine decides again.
+  It then writes the manager an incident notice; "what was done" in a notice
+  is always the platform's record, never the model's words, and a notice may
+  not hold the words "approve" or "approval".
+- **Tickets:** a public reply, an internal note, or a hand-over to a person
+  with the reason. No device or account action can be requested from a
+  ticket: the operator's code has no call for it and the API refuses one.
+  A **security ticket** (flagged, or of category `security`) is never
+  answered by the model: the reply tool is not offered, the API refuses the
+  operator's public message and `waiting_on_staff` for it (403
+  `security_ticket`), and the ticket ends `waiting_on_cyreva`. Once a
+  **person has the ticket** (it is assigned to anyone but the operator, it
+  is resolved or closed, or a technician has written a public message after
+  the message the task was claimed for) the operator's writes answer 409
+  `with_person` and it writes nothing more; it can unassign only itself.
+  That task is recorded as `with_person` and nothing is set on the ticket;
+  if the ticket is later open, unassigned and still without a public
+  message after the task's trigger, the task is due again (it counts as an
+  attempt). A technician's internal note alone does not stop the operator.
+  If **staff write again** while the model is
+  answering, the reply to the older message and `waiting_on_staff` answer
+  409 `stale_task`; that task ends without a write and the new message is a
+  task of its own, shown the whole thread.
+- **Daily brief:** once a day per clinic (after
+  `platform_settings.operator_brief_hour_utc`, default 13), written by the
+  API's own code from counts the platform computed: fixed sentences with
+  numbers in them. No model is called for it and no clinic text or model
+  text is in it. It is written when the operator asks that clinic for work,
+  so it needs the operator process to be running.
+- **Only what comes after switching on:** the database records when the
+  operator was switched on for a clinic (`GET /ai-operator` returns
+  `enabledAt`). Alerts raised and ticket messages written before that
+  moment are not the operator's work. A ticket that staff write on after it
+  is, and the model is then shown that ticket's earlier public messages too.
+  The moment is set at the first switch-on, and again at a switch-on after
+  the operator has been off for more than 24 hours. Switched off and on
+  again within 24 hours, it stays: work that was waiting, and alerts and
+  messages from the time it was off, are the operator's when it is back on.
+- It can never approve anything, change autonomy, touch a kill switch or its
+  own switch, dismiss or close an alert, open, resolve or close a ticket,
+  read Microsoft 365 account names except those of the alert it works on, or
+  reach a clinic of another provider.
+- A model that fails, times out, talks without acting, runs over its budget
+  or has three calls refused leaves the alert or ticket to a person, with a
+  notice or a note the code wrote. The budget is 4 model calls and 150
+  seconds a task, and no further call once 20,000 tokens are used: the
+  count is checked between calls, so the last call can take a task past it
+  (by that call's own size). There is no
+  budget per clinic or per day.
+- **When the API fails** in the middle of a task (busy, restarting), the
+  task is not over: it is recorded as `failed`/`api_error`, is due again,
+  and counts as one of three attempts, like a task stopped by a kill switch
+  or one whose operator died. A hand-over that was interrupted after its
+  note is only finished on the next attempt (the status change), with no
+  second model call. When the attempts are used up the API itself
+  tells a person, in the same transaction that gives the task up: an
+  internal note on the ticket and `waiting_on_cyreva` (a technician's
+  assignment is left alone), or a manager update with no model text and
+  `notAssessedBecause: "abandoned"`. That happens when the operator next
+  asks that clinic for work, so it too needs the operator to be running.
+- A write to the API that got no answer is not sent again (it may have been
+  carried out); the task ends as an API failure and is taken up again.
+- **Alerts first:** `GET /v1/operator/work` says what kind of work is due
+  in each clinic. The loop starts clinics with an alert due first, and a
+  worker started that way claims alert tasks only: when that clinic has no
+  alert left it gives its place back, and the clinic's tickets wait for a
+  later pass (2 s) like any other clinic's. Ticket work is started only
+  while fewer than three of the four workers are busy, so one place is
+  never taken by a ticket. An alert still waits when all four workers hold
+  alert tasks (a hung model call holds one for up to 150 s), and an alert
+  raised in a clinic whose own worker is in the middle of a ticket waits
+  for that ticket task to end.
+- Model-written text is stored in two places only: the body of an incident
+  notice, returned as `{"modelWritten": true, "fields": {...}}` beside
+  platform-written `facts`, and ticket messages written by `ai_operator`,
+  returned with `"modelWritten": true` (every message of that author,
+  including the fixed lines the operator's code and the API write). Both
+  are bounded and are refused if they hold a control character other than
+  line feed and tab or a character that hides or reorders text (zero-width
+  space and joiners, soft hyphen, direction marks, word joiner, byte order
+  mark), or if, after Unicode NFKC folding and with the ideographic full
+  stops read as a dot, they hold
+  anything that reads as an address: `://`, `mailto:`, `tel:`, a UNC path,
+  an e-mail address, a host name (a dot followed by two letters, so a
+  file name such as `notes.docx` is refused too) or a dot written `[.]`.
+  The operator's code and the API hold the same pattern and the same set of
+  characters for both; the database holds them for the notice's body only
+  (a ticket message has no such check in the database). **What still
+  passes all of them:** a phone number, an address spelled out in words
+  ("evil dot example"), a dot followed by a space (`evil. example`), a dot
+  in other brackets (`evil(.)example`), a bare IP address, a host of one
+  label (`localhost:8080/reset`, `intranet/reset`), `http:/evil/fix` with
+  one slash, a host name in another script or in look-alike letters, an
+  invisible character outside the set above (a variation selector, a
+  combining grapheme joiner, a Hangul filler), an approval asked for in
+  other words ("say yes to the pending request"), and any claim or
+  instruction in plain language. The approval wording rule covers incident
+  notices only, not ticket messages or internal notes. Model text can still
+  mislead in plain words.
+- The operator's own audit entries and `operator_tasks` hold ids, fixed
+  words and counts. For a command that the operator (or detection)
+  requested, the audit entry for the device's result holds the size of the
+  device's text (`detail_bytes`), not the text; the text is kept with the
+  command and returned marked untrusted. The
+  model's id is recorded only if it is the configured model (or one named
+  in `CYREVA_OPERATOR_FALLBACK_MODELS`); anything else is recorded as
+  `other`. That check is the operator's; the API holds the field to a
+  pattern only, so someone holding the token without the operator's code
+  can put any string of that pattern there.
+- Refused calls are counted per token, clinic and hour
+  (`operator_refusals`, shown by `GET /operator/tasks` as `refusals`). The
+  first twenty of an hour are audited; after that they are counted without
+  an audit entry, whether or not the token has a task.
+
+```sh
+# by a technician: switch the operator on for a clinic (a manager or a
+# technician can switch it off; off means its token reads nothing there)
+curl -X PUT -H "authorization: Bearer $TECH" -H 'content-type: application/json' \
+  $API/v1/clinics/$CLINIC/ai-operator -d '{"enabled":true}'
+
+# the kill switch stops it too, at once for new work and within a few
+# seconds for a task in flight
+curl -X PUT -H "authorization: Bearer $MGR" -H 'content-type: application/json' \
+  $API/v1/clinics/$CLINIC/ai-kill-switch -d '{"on":true}'
+
+# what the manager is told: incident notices and daily briefs
+curl -H "authorization: Bearer $MGR" $API/v1/clinics/$CLINIC/manager-updates
+# what the operator worked on (technician)
+curl -H "authorization: Bearer $TECH" $API/v1/clinics/$CLINIC/operator/tasks
+
+# run it. With the fake model nothing is sent anywhere but the API: every
+# ticket is handed to a person and every notice says it is canned text.
+CYREVA_API_URL=$API CYREVA_OPERATOR_TOKEN=$AI CYREVA_OPERATOR_MODEL_KIND=fake \
+  node --experimental-strip-types services/operator/src/main.ts
+
+# with the real model (NEVER RUN; needs the agreement above first).
+# CYREVA_OPERATOR_MODEL defaults to claude-fable-5-2, CYREVA_OPERATOR_EFFORT
+# to high; CYREVA_OPERATOR_FALLBACK_MODELS names other model ids that may be
+# recorded by name; the SDK reads the key from ANTHROPIC_API_KEY.
+CYREVA_API_URL=$API CYREVA_OPERATOR_TOKEN=$AI \
+  node --experimental-strip-types services/operator/src/main.ts
+```
+
+Audit entries: `clinic.ai_operator`, `operator.task_claimed`,
+`operator.task_finished` (outcome, turns, token counts, refused calls, model
+id), `operator.task_abandoned` (with the id of the note or notice the API
+wrote), `operator.brief_written`, `operator.call_refused` (a tool name from
+a fixed list, or `unknown`, and a reason code), `operator.request_refused`
+(both only for the first twenty refusals of an hour per token and clinic)
+and `operator.manager_update` (kind and size).
+
+Not built: any notification of a manager update (it is only in the list
+above); a manager's or technician's screen for any of it; the operator
+acting on anything but the two actions above; follow-up on an alert after
+its first notice; ticket replies that use a knowledge base or the device's
+state beyond what the ticket shows; fencing between two operator processes
+run at once (run one); cost accounting beyond token counts per task; a
+daily budget of model calls and tokens per clinic (needed before a pilot);
+a draft-before-send state for model-written replies.
 
 ### Agent files
 

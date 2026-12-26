@@ -1,0 +1,20 @@
+{
+  "name": "@cyreva/operator",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "test": "vitest run",
+    "start": "node --experimental-strip-types src/main.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0"
+  },
+  "devDependencies": {
+    "@cyreva/api": "workspace:*",
+    "@cyreva/db": "workspace:*",
+    "@types/pg": "^8.11.0",
+    "pg": "^8.13.0"
+  }
+}

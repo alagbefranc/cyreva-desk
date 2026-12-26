@@ -37,6 +37,27 @@ export interface TicketContext {
   requireKind: (req: FastifyRequest, ...kinds: Principal["kind"][]) => void;
   audit: (c: pg.ClientBase, clinicId: string, actor: string, event: string, detail: Record<string, unknown>) => Promise<void>;
   httpError: (statusCode: number, message: string) => Error;
+  /**
+   * What holds the AI operator's token back on a ticket (operator.ts, ADR
+   * 0011). `gate` answers with a refusal, or null when the operator may
+   * make this write to this ticket now: no kill switch, a running task for
+   * it, the ticket not taken by a person, and, for a public message or the
+   * change to waiting_on_staff, not a security ticket and no newer message
+   * from the clinic than the one the task was claimed for.
+   * `textOk` is the bound on text a model wrote.
+   */
+  operator: {
+    gate: (
+      c: pg.ClientBase,
+      clinicId: string,
+      ticketId: string,
+      actor: string,
+      write: "public" | "internal" | "waiting_on_staff" | "waiting_on_cyreva" | "assign",
+    ) => Promise<Reply | null>;
+    textOk: (text: unknown, max: number) => boolean;
+    replyMaxChars: number;
+    noteMaxChars: number;
+  };
 }
 
 export const TICKET_SUBJECT_MAX_CHARS = 200;
@@ -99,7 +120,7 @@ function untrusted(text: string): { untrusted: true; text: string } {
   return { untrusted: true, text };
 }
 
-interface TicketRow {
+export interface TicketRow {
   id: string;
   number: number;
   subject: string;
@@ -117,10 +138,10 @@ interface TicketRow {
   resolved_at: Date | null;
 }
 
-const TICKET_COLUMNS = `id, number, subject, category, priority, status, requester_user, device_id, opened_via,
+export const TICKET_COLUMNS = `id, number, subject, category, priority, status, requester_user, device_id, opened_via,
   opened_by, security_flag, assigned_to, created_at, first_response_at, resolved_at`;
 
-function ticketJson(t: TicketRow) {
+export function ticketJson(t: TicketRow) {
   return {
     id: t.id,
     number: t.number,
@@ -140,7 +161,7 @@ function ticketJson(t: TicketRow) {
   };
 }
 
-interface MessageRow {
+export interface MessageRow {
   id: string;
   author_kind: string;
   author_id: string;
@@ -149,13 +170,20 @@ interface MessageRow {
   created_at: Date;
 }
 
-function messageJson(m: MessageRow) {
+/**
+ * A message of the AI operator's token is marked `modelWritten`: its text
+ * may be a model's. That includes the few fixed lines the operator's code
+ * and the API write under that token (a hand-over line, a fallback note):
+ * the table does not record which is which, so all of them carry the mark.
+ */
+export function messageJson(m: MessageRow) {
   return {
     id: m.id,
     authorKind: m.author_kind,
     authorId: m.author_id,
     visibility: m.visibility,
     createdAt: m.created_at,
+    ...(m.author_kind === "ai_operator" ? { modelWritten: true as const } : {}),
     body: untrusted(m.body),
   };
 }
@@ -170,9 +198,23 @@ const ticketParams = {
 const config = { ticketText: true };
 
 export function registerTicketRoutes(app: FastifyInstance, ctx: TicketContext): void {
-  const { inClinic, audited, limited, requireKind, audit, httpError } = ctx;
+  const { inClinic, audited, limited, requireKind, audit, httpError, operator } = ctx;
   const actorOf = (p: Principal) => `${p.kind}:${p.id}`;
   const isProviderSide = (p: Principal) => p.kind === "technician" || p.kind === "ai_operator";
+
+  // What the AI operator may do to a ticket (ADR 0011): reply, add an
+  // internal note, hand it to a person or back to the clinic (two status
+  // changes), take it or let it go. Each only while it has a running task for
+  // that ticket, no kill switch is on, and the ticket is assigned to nobody
+  // or to itself (409 with_person otherwise: it does not write over, or
+  // unassign, a technician who took the ticket). A security ticket it cannot
+  // answer or hand back to the clinic, and it cannot answer past a newer
+  // message from the clinic (operatorTicketGate). It does not open tickets,
+  // link them to action requests, resolve or close them, change their
+  // priority, category or security flag, or assign them to anybody else.
+  // A refusal comes after the clinic is resolved, so that a clinic the token
+  // cannot reach answers 404 as for everybody.
+  const operatorMayNot = (what: string): Reply => ({ status: 403, body: { error: `the AI operator may not ${what}` } });
 
   /**
    * A write under the per-clinic cap. The triggers' refusals become 409 or
@@ -390,6 +432,7 @@ export function registerTicketRoutes(app: FastifyInstance, ctx: TicketContext): 
       const details = body.details ?? "";
       checkBody(details, "details");
       const out = await write(req, async (c, clinic) => {
+        if (p.kind === "ai_operator") return operatorMayNot("open a ticket");
         const inThisClinic = async (table: "devices" | "users", id: string | undefined) => {
           if (id === undefined) return null;
           if (!UUID.test(id)) return undefined;
@@ -482,7 +525,19 @@ export function registerTicketRoutes(app: FastifyInstance, ctx: TicketContext): 
       }
       requireRecordable(p);
       checkBody(body, "body");
+      if (p.kind === "ai_operator") {
+        // What it posts was written by a model: shorter than a person's
+        // message may be, and no links.
+        const max = visibility === "public" ? operator.replyMaxChars : operator.noteMaxChars;
+        if (!operator.textOk(body, max)) {
+          throw httpError(400, `a message of the AI operator is at most ${max} characters and holds no address`);
+        }
+      }
       const out = await write(req, async (c, clinic) => {
+        if (p.kind === "ai_operator") {
+          const refusal = await operator.gate(c, clinic.id, id, actorOf(p), visibility);
+          if (refusal) return refusal;
+        }
         const before = await loadTicket(c, clinic.id, id, true);
         if (!before) return NOT_FOUND;
         if (before.status === "closed" && visibility === "public" && isProviderSide(p)) {
@@ -548,6 +603,13 @@ export function registerTicketRoutes(app: FastifyInstance, ctx: TicketContext): 
       const p = req.principal;
       const want = req.body as { status?: string; priority?: string; category?: string; securityFlag?: boolean };
       const out = await write(req, async (c, clinic) => {
+        if (p.kind === "ai_operator") {
+          if (Object.keys(want).length !== 1 || (want.status !== "waiting_on_staff" && want.status !== "waiting_on_cyreva")) {
+            return operatorMayNot("change a ticket other than to waiting_on_staff or waiting_on_cyreva");
+          }
+          const refusal = await operator.gate(c, clinic.id, id, actorOf(p), want.status);
+          if (refusal) return refusal;
+        }
         const before = await loadTicket(c, clinic.id, id, true);
         if (!before) return NOT_FOUND;
         const status = want.status ?? before.status;
@@ -626,6 +688,13 @@ export function registerTicketRoutes(app: FastifyInstance, ctx: TicketContext): 
       const p = req.principal;
       const { assignedTo } = req.body as { assignedTo: string | null };
       const out = await write(req, async (c, clinic) => {
+        if (p.kind === "ai_operator") {
+          if (assignedTo !== null && assignedTo !== actorOf(p)) return operatorMayNot("assign a ticket to anybody but itself");
+          // The gate answers 409 when the ticket is assigned to anybody else,
+          // so "nobody" here can only take the operator itself off the ticket.
+          const refusal = await operator.gate(c, clinic.id, id, actorOf(p), "assign");
+          if (refusal) return refusal;
+        }
         const before = await loadTicket(c, clinic.id, id, true);
         if (!before) return NOT_FOUND;
         if (before.assigned_to !== assignedTo) {
@@ -669,6 +738,7 @@ export function registerTicketRoutes(app: FastifyInstance, ctx: TicketContext): 
       if (!UUID.test(actionRequestId)) throw httpError(404, "action not found");
       requireRecordable(p);
       const run: Parameters<InClinic>[1] = async (c, clinic) => {
+        if (p.kind === "ai_operator") return operatorMayNot("link a ticket to an action request");
         const ticket = await loadTicket(c, clinic.id, id, true);
         if (!ticket) return NOT_FOUND;
         const request = await c.query<{ id: string }>(

@@ -6,6 +6,7 @@ import { issueApiToken, migrate } from "@cyreva/db";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp, type AppOptions } from "../src/app.ts";
+import { operatorIsolateBody, operatorOnByDefault } from "./operator-fixture.ts";
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL;
 if (!ADMIN_URL) throw new Error("TEST_DATABASE_URL is required (a superuser connection)");
@@ -49,7 +50,7 @@ async function newClinic(name: string): Promise<Clinic> {
     "insert into devices (clinic_id, hostname, platform, public_key) values ($1, 'pc-bounds', 'windows', sha256(gen_random_uuid()::text::bytea)) returning id",
     [c],
   );
-  await db.query("insert into clinic_autonomy (clinic_id, action, granted_by) values ($1, 'device.restart', 'test')", [c]);
+  await db.query("insert into clinic_autonomy (clinic_id, action, granted_by) values ($1, 'device.restart', 'test'), ($1, 'device.isolate', 'test')", [c]);
   const conn = await db.connect();
   try {
     return { c, dev, mgrToken: await issueApiToken(conn, { kind: "manager", userId: mgr, clinicId: c }) };
@@ -104,6 +105,7 @@ beforeAll(async () => {
   const setup = new pg.Client({ connectionString: url.toString() });
   await setup.connect();
   await migrate(setup);
+  await operatorOnByDefault(setup);
   await setup.end();
   dbUrl = url.toString();
   db = new pg.Pool({ connectionString: dbUrl, max: 4 });
@@ -197,7 +199,7 @@ describe("one clinic's stuck audit lock", () => {
       for (let i = 0; i < 5; i++) {
         const read = await s.call(b.mgrToken, "GET", `/v1/clinics/${b.c}/devices`);
         expect([read.status, read.took < 1000]).toEqual([200, true]);
-        const act = await s.call(ai, "POST", `/v1/clinics/${b.c}/actions`, { action: "device.restart", targetId: b.dev });
+        const act = await s.call(tech, "POST", `/v1/clinics/${b.c}/actions`, { action: "device.restart", targetId: b.dev });
         expect([act.status, act.took < 1000]).toEqual([201, true]);
       }
       expect(await busy("bounds_handlers")).toBeLessThanOrEqual(8);
@@ -239,7 +241,7 @@ describe("turning the kill switch on while the clinic's audit lock is stuck", ()
     const s = service({ lockTimeoutMs: 300 });
     const holder = await side();
     try {
-      const queued = await s.call(ai, "POST", `/v1/clinics/${a.c}/actions`, { action: "device.restart", targetId: a.dev });
+      const queued = await s.call(ai, "POST", `/v1/clinics/${a.c}/actions`, await operatorIsolateBody(db, a.c, a.dev));
       expect(queued.body.status).toBe("dispatched");
       const entries = await count("audit_log where clinic_id = $1", [a.c]);
       await holder.query(`select pg_advisory_lock(${AUDIT})`, [a.c]);

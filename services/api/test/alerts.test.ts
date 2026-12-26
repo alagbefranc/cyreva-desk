@@ -6,6 +6,7 @@ import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { allowEntryProblem } from "../src/alerts.ts";
 import { buildApp } from "../src/app.ts";
+import { operatorIsolateBody, operatorOnByDefault } from "./operator-fixture.ts";
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL;
 if (!ADMIN_URL) throw new Error("TEST_DATABASE_URL is required (a superuser connection)");
@@ -191,6 +192,7 @@ beforeAll(async () => {
   const setup = new pg.Client({ connectionString: url.toString() });
   await setup.connect();
   await migrate(setup);
+  await operatorOnByDefault(setup);
   await setup.end();
   dbUrl = url.toString();
   pool = new pg.Pool({ connectionString: dbUrl, max: 12 });
@@ -462,7 +464,7 @@ describe("the decision path holds detection back like the AI operator", () => {
       else expect(a).toMatchObject({ status: "open", response: { outcome: "pause_and_escalate", reason: "limit of 5 device targets per window reached" } });
     }
     // The AI operator draws on the same allowance: it gets no sixth device either.
-    const sixth = await api(t.ai, "POST", `${c.id}/actions`, { action: "device.isolate", targetId: c.devices[5], params: { allow: ALLOW } });
+    const sixth = await api(t.ai, "POST", `${c.id}/actions`, await operatorIsolateBody(pool, c.id, c.devices[5]!));
     expect(sixth.json()).toMatchObject({ outcome: "pause_and_escalate", status: "not_run" });
     // A person is not limited.
     const byHand = await api(t.tech, "POST", `${c.id}/actions`, { action: "device.isolate", targetId: c.devices[5], params: { allow: ALLOW } });
@@ -471,15 +473,15 @@ describe("the decision path holds detection back like the AI operator", () => {
 
   it("the AI operator's actions count against detection too", async () => {
     const c = await mkClinic(6);
-    await pool.query("insert into clinic_autonomy (clinic_id, action, granted_by) values ($1, 'device.restart', 'technician:tech-1')", [c.id]);
+    // The operator's own requests, each for a medium alert that detection's rule leaves alone.
     for (const d of c.devices.slice(0, 5)) {
-      const r = await api(t.ai, "POST", `${c.id}/actions`, { action: "device.restart", targetId: d });
-      expect(r.json()).toMatchObject({ outcome: "execute" });
+      const r = await api(t.ai, "POST", `${c.id}/actions`, await operatorIsolateBody(pool, c.id, d));
+      expect(r.json().outcome).toMatch(/^execute/);
     }
     const alert = await report(c.devices[5]!);
     await pass();
     expect((await read(t.tech, c.id, alert.id)).alert).toMatchObject({ status: "open", response: { outcome: "pause_and_escalate" } });
-    expect(await count("commands where clinic_id = $1 and action = 'device.isolate'", [c.id])).toBe(0);
+    expect(await count("commands where clinic_id = $1 and action = 'device.isolate' and target_id = $2", [c.id, c.devices[5]])).toBe(0);
   });
 });
 

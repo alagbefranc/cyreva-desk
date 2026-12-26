@@ -506,6 +506,8 @@ describe("who can see and change alerts", () => {
       "alert_response_clinics",
       "alert_text_ok",
       "alert_transition_allowed",
+      // Migration 0011: the action the AI operator may ask for, per kind and severity. Read by the API.
+      "operator_alert_action",
     ]);
     await expect(run({ clinicId: ids.a }, "select * from gateway_report_alert($1, 'n', 'decoy.touched', 'critical', 'k', '{}')", [ids.devA])).rejects.toMatchObject({ code: "42501" });
     await expect(

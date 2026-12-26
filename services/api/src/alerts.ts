@@ -50,6 +50,7 @@ export interface AlertContext {
     who: { kind: Principal["kind"]; id: string },
     want: { action: string; targetId: string; params: Record<string, string> },
     also?: Record<string, string>,
+    alertId?: string | null,
   ) => Promise<RequestedAction>;
 }
 
@@ -158,7 +159,7 @@ export function allowEntryProblem(entry: string): string | null {
 
 // Rows and their JSON --------------------------------------------------------------------------
 
-interface AlertRow {
+export interface AlertRow {
   id: string;
   device_id: string | null;
   account_id: string | null;
@@ -188,6 +189,8 @@ interface AlertRow {
   created_at: Date;
   updated_at: Date;
   device_isolated: boolean | null;
+  operator_action: string | null;
+  operator_target: string | null;
 }
 
 /**
@@ -195,13 +198,19 @@ interface AlertRow {
  * it is now. `contained` records that the device once reported its isolation
  * done; a person may have released it since.
  */
-const ALERT_COLUMNS = `id, device_id, account_id, signal_at, escalation, correlated_alert_id, kind, severity, detail, last_detail, dedup_key, report_count, last_reported_at, status,
+export const ALERT_COLUMNS = `id, device_id, account_id, signal_at, escalation, correlated_alert_id, kind, severity, detail, last_detail, dedup_key, report_count, last_reported_at, status,
   action_request_id, response_outcome, response_reason, responded_at, response_result, response_result_at,
   resolution_reason, resolved_by, resolved_at, created_at, updated_at,
   (select d.isolated from devices d where d.id = alerts.device_id and d.clinic_id = alerts.clinic_id) as device_isolated,
   (select a.user_principal_name from identity_accounts a where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id) as account_upn,
   (select a.display_name from identity_accounts a where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id) as account_name,
-  (select a.is_admin from identity_accounts a where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id) as account_is_admin`;
+  (select a.is_admin from identity_accounts a where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id) as account_is_admin,
+  operator_alert_action(kind, severity) as operator_action,
+  case when device_id is not null
+       then (select alerts.device_id::text from clinic_isolation_allowlists l where l.clinic_id = alerts.clinic_id)
+       else (select a.user_id::text from identity_accounts a
+              where a.id = alerts.account_id and a.clinic_id = alerts.clinic_id
+                and a.removed_at is null and not a.is_admin) end as operator_target`;
 
 /**
  * An alert as the API returns it. Three members hold what the device chose
@@ -220,8 +229,17 @@ const ALERT_COLUMNS = `id, device_id, account_id, signal_at, escalation, correla
  * requested (administrator_account, no_linked_user, account_removed).
  * `correlatedAlertId` is the other alert of the same account, of a different
  * kind, that raised this one to high (ADR 0010, "Correlation"); null otherwise.
+ *
+ * `operatorAction` is the one action the AI operator may request while it
+ * works on this alert, with its target, or null when there is none: the
+ * table gives none for this kind and severity, the alert has ended, the
+ * clinic has no care-safe allow-list, or the account is an administrator's,
+ * gone, or linked to no user. The platform computes it from its own rows
+ * (operator_alert_action, migration 0011); nothing the device or the tenant
+ * wrote is read for it. It says what may be ASKED: the request is still
+ * decided by the policy engine.
  */
-function alertJson(a: AlertRow) {
+export function alertJson(a: AlertRow) {
   return {
     id: a.id,
     deviceId: a.device_id,
@@ -234,6 +252,10 @@ function alertJson(a: AlertRow) {
     signalAt: a.signal_at,
     escalation: a.escalation,
     correlatedAlertId: a.correlated_alert_id,
+    operatorAction:
+      a.operator_action !== null && a.operator_target !== null && ["open", "responding", "contained"].includes(a.status)
+        ? { action: a.operator_action, targetId: a.operator_target }
+        : null,
     kind: a.kind,
     severity: a.severity,
     status: a.status,
@@ -862,7 +884,9 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
         }
 
         // One isolation per device: is one under way, or done and still in
-        // place? An alert joins only an isolation that will stay in place:
+        // place, requested by detection or by the AI operator (which may
+        // have answered this alert, or another of this device, at medium)?
+        // An alert joins only an isolation that will stay in place:
         //   - one under way, if no release waits behind it in the queue;
         //   - one that is done, if the device is isolated and no release is
         //     on its way at all.
@@ -891,7 +915,7 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
                select k.id, k.created_at, k.status, k.result_status from commands k
                where k.action_request_id = ar.id and k.clinic_id = ar.clinic_id
                order by k.created_at, k.id limit 1) cmd on true
-             where ar.clinic_id = $1 and ar.requested_by = 'detection' and ar.action = 'device.isolate'
+             where ar.clinic_id = $1 and ar.requested_by in ('detection', 'ai_operator') and ar.action = 'device.isolate'
                and ar.target_id = $2 and ar.status in ('dispatched', 'completed')
              order by ar.created_at desc, ar.id desc limit 1`,
             [clinic.id, deviceId],
@@ -963,7 +987,8 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
    * as well (alerts_before_update, migration 0010).
    *
    * One revocation per incident: while a revocation requested for an
-   * earlier alert of the same account is queued and not yet started, or was
+   * earlier alert of the same account (by detection, or by the AI operator
+   * for any alert of the account) is queued and not yet started, or was
    * started (or done) late enough after this alert's signal to cover it
    * (account_revocation_covers), this alert joins it. A revocation is a
    * moment, not a state: a sign-in after it is not covered, and gets a fresh
@@ -1010,15 +1035,24 @@ export function createAlertResponder(ctx: AlertContext, deps: ResponderDeps): Al
                 case when cmd.started_at is null then cmd.result_status is null
                      else account_revocation_covers(this.signal_at, cmd.started_at) end as covers
          from alerts this
-         join alerts a2 on a2.clinic_id = this.clinic_id and a2.account_id = this.account_id and a2.id <> this.id
-         join action_requests ar on ar.id = a2.action_request_id and ar.clinic_id = a2.clinic_id
+         join action_requests ar on ar.clinic_id = this.clinic_id
          left join lateral (
            select k.status, k.result_status, k.started_at from commands k
            where k.action_request_id = ar.id and k.clinic_id = ar.clinic_id and k.target_kind = 'account'
            order by k.created_at, k.id limit 1) cmd on true
          where this.id = $1 and this.clinic_id = $2
-           and ar.requested_by = 'detection' and ar.action = 'account.revoke_sessions'
+           and ar.action = 'account.revoke_sessions'
            and ar.target_id = $3 and ar.status in ('dispatched', 'completed')
+           -- Detection's own, for an earlier alert of this account; or the AI
+           -- operator's, for any alert of this account, this one included
+           -- (it answered at medium, and the alert has risen since).
+           and ((ar.requested_by = 'detection' and exists (
+                   select from alerts a2
+                   where a2.clinic_id = this.clinic_id and a2.account_id = this.account_id and a2.id <> this.id
+                     and a2.action_request_id = ar.id))
+                or (ar.requested_by = 'ai_operator' and exists (
+                   select from alerts a3
+                   where a3.clinic_id = this.clinic_id and a3.id = ar.alert_id and a3.account_id = this.account_id)))
          order by ar.created_at desc, ar.id desc limit 1`,
         [id, clinic.id, userId],
       )

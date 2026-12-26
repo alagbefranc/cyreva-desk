@@ -8,6 +8,7 @@ import type { FastifyInstance } from "fastify";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.ts";
+import { operatorIsolateBody, operatorOnByDefault } from "./operator-fixture.ts";
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL;
 if (!ADMIN_URL) throw new Error("TEST_DATABASE_URL is required (a superuser connection)");
@@ -72,7 +73,7 @@ async function newClinic(name: string): Promise<Fixture> {
   const c = await one("insert into clinics (provider_id, name, jurisdiction) values ($1, $2, 'CA-MB') returning id", [provider, name]);
   const mgr = await one("insert into users (clinic_id, email, display_name, role) values ($1, 'm@lock.test', 'M', 'manager') returning id", [c]);
   const dev = await one("insert into devices (clinic_id, hostname, platform, public_key) values ($1, 'pc-lock', 'windows', sha256(gen_random_uuid()::text::bytea)) returning id", [c]);
-  await pool.query("insert into clinic_autonomy (clinic_id, action, granted_by) values ($1, 'device.restart', 'test')", [c]);
+  await pool.query("insert into clinic_autonomy (clinic_id, action, granted_by) values ($1, 'device.restart', 'test'), ($1, 'device.isolate', 'test')", [c]);
   const conn = await pool.connect();
   try {
     return { c, mgr, dev, mgrToken: await issueApiToken(conn, { kind: "manager", userId: mgr, clinicId: c }) };
@@ -98,6 +99,7 @@ beforeAll(async () => {
   const setup = new pg.Client({ connectionString: url.toString() });
   await setup.connect();
   await migrate(setup);
+  await operatorOnByDefault(setup);
   await setup.end();
   dbUrl = url.toString();
   pool = new pg.Pool({ connectionString: dbUrl, max: 8 });
@@ -124,7 +126,9 @@ describe("one lock order for every audited route", () => {
   it("each waits for the clinic's audit lock before it locks the clinic row or any other row", { timeout: 60_000 }, async () => {
     const f = await newClinic("Order");
     const base = `/v1/clinics/${f.c}`;
-    const queued = (await call(t.ai, "POST", `${base}/actions`, { action: "device.restart", targetId: f.dev })).json();
+    // The AI operator's one action: isolating the device of an alert it works on (ADR 0011).
+    const queued = (await call(t.ai, "POST", `${base}/actions`, await operatorIsolateBody(pool, f.c, f.dev))).json();
+    const aiBody = await operatorIsolateBody(pool, f.c, f.dev);
     expect(queued.status).toBe("dispatched");
     const wipe = await pendingWipe(f);
     const refused = await pendingWipe(f);
@@ -135,8 +139,9 @@ describe("one lock order for every audited route", () => {
       "kill switch off, with an AI command to sweep": [() => call(t.tech, "PUT", `${base}/ai-kill-switch`, { on: false }), 200],
       "action, technician": [() => call(t.tech, "POST", `${base}/actions`, { action: "device.restart", targetId: f.dev }), 201],
       "action, manager": [() => call(f.mgrToken, "POST", `${base}/actions`, { action: "device.lock", targetId: f.dev }), 201],
-      "action, AI operator": [() => call(t.ai, "POST", `${base}/actions`, { action: "device.restart", targetId: f.dev }), 201],
-      "action nobody knows": [() => call(t.ai, "POST", `${base}/actions`, { action: "device.explode", targetId: "x" }), 201],
+      "action, AI operator": [() => call(t.ai, "POST", `${base}/actions`, aiBody), 201],
+      "action, AI operator, refused and audited": [() => call(t.ai, "POST", `${base}/actions`, { action: "device.restart", targetId: f.dev }), 403],
+      "action nobody knows": [() => call(t.tech, "POST", `${base}/actions`, { action: "device.explode", targetId: "x" }), 201],
       approval: [() => approve(f, wipe), 200],
       "approval that is refused": [
         () => call(f.mgrToken, "POST", `${base}/actions/${refused}/approve`, { action: "device.wipe", targetId: f.dev, params: { other: "x" } }),
@@ -166,6 +171,8 @@ describe("one lock order for every audited route", () => {
         ["commands where clinic_id = $1", f.c],
         ["clinic_autonomy where clinic_id = $1", f.c],
         ["enrolment_tokens where clinic_id = $1", f.c],
+        ["alerts where clinic_id = $1", f.c],
+        ["operator_tasks where clinic_id = $1", f.c],
       ] as const) {
         await expect(probe.query(`select 1 from ${row[0]} for update nowait`, [row[1]]), `${name}: ${row[0]}`).resolves.toBeDefined();
       }
@@ -182,7 +189,8 @@ describe("one lock order for every audited route", () => {
     const f = await newClinic("Decision first");
     const wipe = await pendingWipe(f);
     const holder = await side();
-    for (const send of [() => call(t.ai, "POST", `/v1/clinics/${f.c}/actions`, { action: "device.restart", targetId: f.dev }), () => approve(f, wipe)]) {
+    const aiBody = await operatorIsolateBody(pool, f.c, f.dev);
+    for (const send of [() => call(t.ai, "POST", `/v1/clinics/${f.c}/actions`, aiBody), () => approve(f, wipe)]) {
       await holder.query(`select pg_advisory_lock(${AUDIT})`, [f.c]);
       const pending = send();
       await waitForAdvisory();

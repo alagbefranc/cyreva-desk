@@ -11,6 +11,7 @@ import type { FastifyInstance } from "fastify";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.ts";
+import { operatorOnByDefault } from "./operator-fixture.ts";
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL;
 if (!ADMIN_URL) throw new Error("TEST_DATABASE_URL is required (a superuser connection)");
@@ -249,6 +250,7 @@ beforeAll(async () => {
   const setup = new pg.Client({ connectionString: url.toString() });
   await setup.connect();
   await migrate(setup);
+  await operatorOnByDefault(setup);
   await setup.end();
   dbUrl = url.toString();
   pool = new pg.Pool({ connectionString: dbUrl, max: 12 });

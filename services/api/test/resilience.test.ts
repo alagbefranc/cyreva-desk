@@ -10,6 +10,7 @@ import { issueApiToken, migrate } from "@cyreva/db";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.ts";
+import { operatorOnByDefault } from "./operator-fixture.ts";
 import { privilegedDbProblems } from "../src/dbrole.ts";
 
 // Password for the throwaway login roles, for servers that require one.
@@ -119,6 +120,7 @@ beforeAll(async () => {
   const setup = new pg.Client({ connectionString: dbUrl });
   await setup.connect();
   await migrate(setup);
+  await operatorOnByDefault(setup);
   const prov = (await setup.query<{ id: string }>("insert into providers (name) values ('Cyreva') returning id"))
     .rows[0]!.id;
   for (const k of ["a", "b", "c"] as const) {

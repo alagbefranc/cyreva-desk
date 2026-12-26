@@ -26,6 +26,13 @@ import {
   type ResponderOptions,
 } from "./alerts.ts";
 import { registerM365Routes, type M365Options } from "./m365.ts";
+import {
+  OPERATOR_TEXT_LIMITS,
+  operatorActionRequest,
+  operatorTextOk,
+  operatorTicketGate,
+  registerOperatorRoutes,
+} from "./operator.ts";
 import { registerTicketRoutes } from "./tickets.ts";
 
 export interface Principal {
@@ -250,6 +257,8 @@ const jitter = (attempt: number) => sleep(attempt * (20 + Math.floor(Math.random
 interface ClinicRow {
   id: string;
   ai_kill_switch: boolean;
+  /** The per-clinic switch of the AI operator (migration 0011). */
+  operator_enabled: boolean;
 }
 
 interface Reply {
@@ -308,7 +317,7 @@ async function resolveTarget(
  * is open the decision waits and then sees the switch on, and if it arrives
  * during the decision it waits until the decision has committed.
  */
-async function policyContext(c: pg.ClientBase, clinic: ClinicRow): Promise<PolicyContext & { stamp: string }> {
+async function policyContext(c: pg.ClientBase, clinic: { id: string }): Promise<PolicyContext & { stamp: string }> {
   const clinicKill = (
     await c.query<{ ai_kill_switch: boolean }>("select ai_kill_switch from clinics where id = $1 for share", [
       clinic.id,
@@ -570,11 +579,16 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
           // Bound how long one request can hold or wait for the clinic lock.
           await c.query(`set local lock_timeout = '${lockTimeoutMs}ms'`);
           await c.query(`set local statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`);
-          const r = await c.query<ClinicRow>("select id, ai_kill_switch from clinics where id = $1", [
-            clinicId,
-          ]);
+          const r = await c.query<ClinicRow>(
+            "select id, ai_kill_switch, operator_enabled from clinics where id = $1",
+            [clinicId],
+          );
           const clinic = r.rows[0];
           if (!clinic) throw httpError(404, "clinic not found");
+          // THE OFF SWITCH of the AI operator, in the one place every clinic
+          // route passes: a clinic that has not switched the operator on does
+          // not exist for its token. It reads nothing there and writes nothing.
+          if (p.kind === "ai_operator" && !clinic.operator_enabled) throw httpError(404, "clinic not found");
           const out = await fn(c, clinic);
           // Not committed after its time: withScope rolls back on a throw.
           if (Date.now() > endsAt) throw busyError();
@@ -726,13 +740,16 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
    * The caller holds the clinic's decision lock and audit lock (`decide`, or
    * `audited` with decisionLock), so two requests cannot both slip under a
    * blast-radius limit. `also` is added to the audit entry (ids only).
+   * `alertId` is stored on the request: the AI operator's requests name the
+   * alert they are for, and the database refuses one that does not (0011).
    */
   async function requestAction(
     c: pg.ClientBase,
-    clinic: ClinicRow,
+    clinic: { id: string; ai_kill_switch: boolean },
     who: { kind: Requester; id: string },
     want: { action: string; targetId: string; params: Record<string, string> },
     also: Record<string, string> = {},
+    alertId: string | null = null,
   ): Promise<RequestedAction> {
     const ctx = await policyContext(c, clinic);
 
@@ -756,8 +773,9 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
 
     const inserted = await c.query<{ id: string }>(
       `insert into action_requests
-         (clinic_id, action, target_id, requested_by, requester_id, outcome, reason, confirm_by, params, status)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) returning id`,
+         (clinic_id, action, target_id, requested_by, requester_id, outcome, reason, confirm_by, params, status,
+          alert_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) returning id`,
       [
         clinic.id,
         want.action,
@@ -769,6 +787,7 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
         confirmBy,
         JSON.stringify(want.params),
         status,
+        alertId,
       ],
     );
     const id = inserted.rows[0]!.id;
@@ -806,17 +825,37 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
               maxProperties: 16,
               additionalProperties: { type: "string", maxLength: 256 },
             },
+            // The alert the request is for. The AI operator must send it and
+            // nobody else may.
+            alertId: { type: "string", maxLength: 36 },
           },
         },
       },
     },
     async (req, reply) => {
-      const body = req.body as { action: string; targetId: string; params?: Record<string, string> };
+      const body = req.body as { action: string; targetId: string; params?: Record<string, string>; alertId?: string };
       const p = req.principal;
       const params = body.params ?? {};
       if (!cleanText(body.targetId) || !cleanParams(params)) {
         throw httpError(400, "targetId and params must be plain text without control characters");
       }
+      if (p.kind === "ai_operator") {
+        // The AI operator has a path of its own to the same decision: an
+        // action only for an alert, only the table's, only on that alert's
+        // target (operator.ts). There is no other way for its token.
+        let out: Reply;
+        try {
+          out = await decide(req, (c, clinic) => operatorActionRequest({ audit, requestAction }, c, clinic, p, body));
+        } catch (err) {
+          // The database's own check of the same rule (0011). The transaction
+          // is rolled back: nothing was requested.
+          if ((err as { code?: string }).code !== "CY025") throw err;
+          req.log.warn({ code: "CY025" }, "the database refused an action request of the AI operator");
+          return reply.status(403).send({ error: "not permitted for the AI operator", code: "refused_by_database" });
+        }
+        return reply.status(out.status).send(out.body);
+      }
+      if (body.alertId !== undefined) throw httpError(400, "alertId is for the AI operator's requests only");
       const out = await decide(req, async (c, clinic) => {
         const r = await requestAction(c, clinic, p, { action: body.action, targetId: body.targetId, params });
         if (!r.found) return { status: 404, body: { error: "target not found in this clinic" } };
@@ -1185,8 +1224,34 @@ export function buildApp(pool: pg.Pool, opts: AppOptions = {}): FastifyInstance 
     },
   );
 
+  // The AI operator: its switch, its work list, its tasks and what it tells
+  // the manager. Its writes are counted on their own.
+  registerOperatorRoutes(app, {
+    pool,
+    checkout,
+    inClinic,
+    audited,
+    limited: limiter(),
+    administer,
+    requireKind,
+    audit,
+    httpError,
+  });
   registerM365Routes(app, { pool, m365: opts.m365, inClinic, requireKind, checkout, audit });
-  registerTicketRoutes(app, { inClinic, audited, limited: limitedTickets, requireKind, audit, httpError });
+  registerTicketRoutes(app, {
+    inClinic,
+    audited,
+    limited: limitedTickets,
+    requireKind,
+    audit,
+    httpError,
+    operator: {
+      gate: operatorTicketGate,
+      textOk: operatorTextOk,
+      replyMaxChars: OPERATOR_TEXT_LIMITS.reply,
+      noteMaxChars: OPERATOR_TEXT_LIMITS.note,
+    },
+  });
 
   // Alert writes (dismiss, close) are counted on their own as well.
   const alertContext = {

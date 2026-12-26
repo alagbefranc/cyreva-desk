@@ -346,9 +346,11 @@ describe("a result for a cancelled command", () => {
       action: "device.isolate",
       device_id: ids.dev,
       status: "succeeded",
-      detail: "done before the stop",
+      // A command the AI operator requested: the size of the device's text, not the text (migration 0011).
+      detail_bytes: "done before the stop".length,
       was_sent: true,
     });
+    expect(rows[1]!.detail).not.toHaveProperty("detail");
     expect(rows[1]!.detail.action_request_id).toBeTruthy();
     // The device did isolate itself.
     expect(await isolated(ids.dev)).toBe(true);

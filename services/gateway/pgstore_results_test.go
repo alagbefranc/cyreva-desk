@@ -260,9 +260,11 @@ func TestPGResultAfterCancel(t *testing.T) {
 			where event = 'command.result_after_cancel' and actor = 'gateway'
 			  and detail->>'command_id' = $1 and detail->>'device_id' = $2
 			  and detail->>'action' = 'device.isolate' and detail->>'status' = 'succeeded'
-			  and detail->>'detail' = 'already isolated' and detail ? 'action_request_id'
+			  and (detail->>'detail_bytes')::int = length('already isolated') and not detail ? 'detail'
+			  and detail ? 'action_request_id'
 			  and (detail->>'was_sent')::boolean`, cmd, id.DeviceID)
 	}
+	// A command the AI operator requested: the audit entry holds the size of the device's text, not the text (migration 0011).
 	if audited() != 1 {
 		t.Fatalf("command.result_after_cancel audited %d times, want 1", audited())
 	}

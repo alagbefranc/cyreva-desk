@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # End-to-end smoke test using the real entry points: migrates an empty
 # database, starts the API and the gateway, enrols an agent, and walks one
-# device through an AI isolation and a manager-approved wipe, up to the
-# agent's reported results and the command.delivered audit entries. The agent
-# runs in observe mode (its default): nothing on this machine is changed.
-# Then the agent opens a support ticket through the gateway, the AI operator
-# answers it, and the manager sees the answer but not the internal note.
+# device through a technician's isolation and a manager-approved wipe, up to
+# the agent's reported results and the command.delivered audit entries. The
+# agent runs in observe mode (its default): nothing on this machine is changed.
+# The AI operator's token is shown to reach nothing until a technician
+# switches the operator on for the clinic, and to be refused an action that
+# is not an alert's own (ADR 0011).
+# Then the agent opens a support ticket through the gateway; the AI operator
+# (services/operator, as its own process, with the FAKE model: no model
+# provider is contacted) hands it to a person with internal notes; a
+# technician answers, and the manager sees the answer but no internal note.
 # Then one pass of the connector over an account command. No clinic is
 # connected to Microsoft 365 here, so the connector has nothing to call and
 # makes no network request.
@@ -30,7 +35,7 @@ cleanup() { kill "${pids[@]}" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 fail() {
   echo "SMOKE FAILED: $*" >&2
-  for l in api gateway connector b c d; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
+  for l in api gateway operator connector b c d; do echo "--- $l log" >&2; tail -20 "$work/$l.log" >&2 || true; done
   exit 1
 }
 expect() { [ "$2" = "$3" ] || fail "$1: expected '$3', got '$2'"; echo "ok   $1"; }
@@ -72,18 +77,36 @@ device=$(jq -r .device_id "$work/identity.json")
 expect "device appears with inventory" \
   "$(call "$mgr" GET /devices | jq -r '.devices[0].facts["os.platform"].text')" "$(go env GOOS)"
 
-expect "AI isolation without autonomy stays in shadow" \
-  "$(call "$ai" POST /actions "{\"action\":\"device.isolate\",\"targetId\":\"$device\"}" | jq -r .outcome)" shadow
-call "$tech" PUT /autonomy/device.isolate '{"granted":true}' >/dev/null
-isolate=$(call "$ai" POST /actions "{\"action\":\"device.isolate\",\"targetId\":\"$device\"}")
-expect "AI isolation with autonomy executes" "$(jq -r .outcome <<<"$isolate")" execute
+# The AI operator is off for a clinic until a technician switches it on: its
+# token reads nothing there. Once on, the only action it may request is the
+# one an open alert allows, for that alert's own device or account.
+status() { # token method path [json]
+  curl -s -o /dev/null -w '%{http_code}' -X "$2" -H "authorization: Bearer $1" -H 'content-type: application/json' "$api/v1/clinics/$clinic$3" ${4:+-d "$4"}
+}
+expect "the AI operator is off for a new clinic: its token reads nothing" "$(status "$ai" GET /devices)" 404
+expect "a manager cannot switch the AI operator on" "$(status "$mgr" PUT /ai-operator '{"enabled":true}')" 403
+expect "a technician switches the AI operator on for the clinic" \
+  "$(call "$tech" PUT /ai-operator '{"enabled":true}' | jq -r .enabled)" true
+expect "the AI operator's token now reads the clinic" "$(status "$ai" GET /devices)" 200
+expect "an isolation by the AI operator's token with no alert behind it is refused" \
+  "$(status "$ai" POST /actions "{\"action\":\"device.isolate\",\"targetId\":\"$device\"}")" 403
+expect "so is a wipe" "$(status "$ai" POST /actions "{\"action\":\"device.wipe\",\"targetId\":\"$device\"}")" 403
+expect "the refusals are in the audit log and no request was made" \
+  "$(sql "select (select count(*) from audit_log where clinic_id = '$clinic' and event = 'operator.request_refused') || ' ' || (select count(*) from action_requests where clinic_id = '$clinic')")" "2 0"
+
+# The clinic lets isolation run without a person: this is what detection's
+# isolate, further down, runs under.
+expect "a technician grants the clinic's autonomy for isolation" \
+  "$(status "$tech" PUT /autonomy/device.isolate '{"granted":true}')" 200
+isolate=$(call "$tech" POST /actions "{\"action\":\"device.isolate\",\"targetId\":\"$device\"}")
+expect "a technician's isolation executes" "$(jq -r .outcome <<<"$isolate")" execute
 isolate_id=$(jq -r .id <<<"$isolate")
 
-wipe=$(call "$ai" POST /actions "{\"action\":\"device.wipe\",\"targetId\":\"$device\"}")
-expect "AI wipe waits for approval" "$(jq -r .status <<<"$wipe")" pending_approval
+wipe=$(call "$tech" POST /actions "{\"action\":\"device.wipe\",\"targetId\":\"$device\"}")
+expect "a wipe waits for the manager's approval" "$(jq -r .status <<<"$wipe")" pending_approval
 wipe_id=$(jq -r .id <<<"$wipe")
 approval="{\"action\":\"device.wipe\",\"targetId\":\"$device\",\"params\":{}}"
-expect "AI cannot approve its own wipe" \
+expect "the AI operator cannot approve a wipe" \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $ai" -H 'content-type: application/json' "$api/v1/clinics/$clinic/actions/$wipe_id/approve" -d "$approval")" 403
 
 sleep 6 # default minimum check-in interval is 5 seconds
@@ -144,25 +167,50 @@ expect "ticket is linked to the device and came through the agent" \
 expect "the AI operator gets the text marked untrusted" \
   "$(jq -c '[.ticket.subject.untrusted, .messages[0].body.untrusted, .messages[0].authorKind]' <<<"$opened")" '[true,true,"staff"]'
 expect "the text arrived as typed" "$(jq -r '.messages[0].body.text' <<<"$opened")" "$ticket_text"
-expect "AI operator replies publicly" \
-  "$(call "$ai" POST "/tickets/$ticket/messages" '{"body":"Please switch the printer off and on again."}' | jq -r '.ticket.firstResponseAt != null')" true
+expect "the AI operator's token cannot write to a ticket it has not claimed as a task" \
+  "$(status "$ai" POST "/tickets/$ticket/messages" '{"body":"Please switch the printer off and on again."}')" 403
+# The operator itself, as its own process: the API's address and its token are
+# all it is given (no database address), and the fake model stands in for the
+# model provider, so nothing leaves this machine. The fake hands every ticket
+# to a person.
+env -u DATABASE_URL -u ANTHROPIC_API_KEY CYREVA_API_URL="$api" CYREVA_OPERATOR_TOKEN="$ai" CYREVA_OPERATOR_MODEL_KIND=fake \
+  node --experimental-strip-types services/operator/src/main.ts > "$work/operator.log" 2>&1 & operator=$!; pids+=($operator)
+for _ in $(seq 1 150); do
+  [ "$(sql "select count(*) from operator_tasks where clinic_id = '$clinic' and kind = 'ticket' and state <> 'running'")" = 1 ] && break
+  sleep 0.2
+done
+kill "$operator" 2>/dev/null || true
+expect "the operator process worked on the ticket and handed it to a person" \
+  "$(sql "select state || ' ' || outcome || ' ' || model_id || ' ' || refused_calls from operator_tasks where clinic_id = '$clinic' and kind = 'ticket'")" "handed_off escalated fake-scripted-1 0"
+expect "the ticket waits on Cyreva, unassigned, with the operator's internal notes" \
+  "$(call "$tech" GET "/tickets/$ticket" | jq -r '[.ticket.status, (.ticket.assignedTo // "nobody"), ([.messages[] | .authorKind + "/" + .visibility] | join(" "))] | join(" | ")')" \
+  "waiting_on_cyreva | nobody | staff/public ai_operator/internal ai_operator/internal"
+expect "the manager sees none of the operator's notes" \
+  "$(call "$mgr" GET "/tickets/$ticket" | jq -r '[.messages[] | .authorKind + "/" + .visibility] | join(" ")')" "staff/public"
+grep -q '"event":"fake_model"' "$work/operator.log" || fail "the operator did not say it runs the fake model: $(cat "$work/operator.log")"
+expect "a technician replies publicly" \
+  "$(call "$tech" POST "/tickets/$ticket/messages" '{"body":"Please switch the printer off and on again."}' | jq -r '.ticket.firstResponseAt != null')" true
 expect "technician adds an internal note" \
   "$(call "$tech" POST "/tickets/$ticket/messages" '{"body":"SMOKE-INTERNAL third printer fault this month","visibility":"internal"}' | jq -r .message.visibility)" internal
 expect "a manager cannot write an internal note" \
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $mgr" -H 'content-type: application/json' "$api/v1/clinics/$clinic/tickets/$ticket/messages" -d '{"body":"x","visibility":"internal"}')" 403
 seen=$(call "$mgr" GET "/tickets/$ticket")
 expect "manager sees the request and the reply" \
-  "$(jq -r '[.messages[] | .authorKind + "/" + .visibility] | join(" ")' <<<"$seen")" "staff/public ai_operator/public"
+  "$(jq -r '[.messages[] | .authorKind + "/" + .visibility] | join(" ")' <<<"$seen")" "staff/public technician/public"
 grep -q "SMOKE-INTERNAL" <<<"$seen" && fail "manager was shown the internal note"
-expect "provider side sees the note" "$(call "$tech" GET "/tickets/$ticket" | jq -r '.messages | length')" 3
-resolved=$(call "$ai" PATCH "/tickets/$ticket" '{"status":"resolved"}')
-expect "AI operator resolves the ticket" "$(jq -r '[.ticket.status, (.ticket.resolvedAt != null)] | join(" ")' <<<"$resolved")" "resolved true"
+expect "provider side sees the notes" "$(call "$tech" GET "/tickets/$ticket" | jq -r '.messages | length')" 5
+expect "the AI operator's token cannot resolve a ticket" "$(status "$ai" PATCH "/tickets/$ticket" '{"status":"resolved"}')" 403
+resolved=$(call "$tech" PATCH "/tickets/$ticket" '{"status":"resolved"}')
+expect "a technician resolves the ticket" "$(jq -r '[.ticket.status, (.ticket.resolvedAt != null)] | join(" ")' <<<"$resolved")" "resolved true"
 expect "each ticket step is in the audit log" \
   "$(sql "select string_agg(event, ' ' order by seq) from audit_log where clinic_id = '$clinic' and detail->>'ticket_id' = '$ticket'")" \
-  "ticket.opened ticket.message ticket.message ticket.status_changed"
+  "ticket.opened ticket.message ticket.message ticket.status_changed ticket.message ticket.message ticket.status_changed"
 expect "the audit log holds none of the ticket's text" \
   "$(sql "select count(*) from audit_log where detail::text ~ 'SMOKE-|printer'")" 0
-grep -q "SMOKE-\|printer" "$work/api.log" "$work/gateway.log" && fail "ticket text was written to a service log"
+grep -q "SMOKE-\|printer" "$work/api.log" "$work/gateway.log" "$work/operator.log" && fail "ticket text was written to a service log"
+expect "the operator's audit entries carry ids, fixed words and counts" \
+  "$(sql "select string_agg(event, ' ' order by seq) from audit_log where clinic_id = '$clinic' and event like 'operator.task%' and detail->>'kind' = 'ticket'")" \
+  "operator.task_claimed operator.task_finished"
 echo "ok   ticket text is in no service log"
 expect "the ticket created no action request" \
   "$(sql "select count(*) from action_requests where clinic_id = '$clinic'")" "$requests_before"

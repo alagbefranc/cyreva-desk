@@ -972,6 +972,8 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
   // Status, disconnect and lists ----------------------------------------------
 
   app.get("/v1/clinics/:clinicId/integrations/microsoft365", async (req, reply) => {
+    // The tenant's name is the tenant's text, returned bare: not for the AI operator (ADR 0011).
+    requireKind(req, "technician", "manager");
     const out = await inClinic(req, async (c, clinic) => {
       const r = await c.query(
         `select kind, status, tenant_id as "tenantId", tenant_name as "tenantName",
@@ -1057,6 +1059,9 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
   } as const;
 
   app.get("/v1/clinics/:clinicId/identity-accounts", { schema: { querystring: listQuery } }, async (req, reply) => {
+    // Not open to the AI operator: the names in this list are the tenant's own text and are returned
+    // bare here. It is handed an alert's account, marked, with its task (ADR 0011).
+    requireKind(req, "technician", "manager");
     const withRemoved = (req.query as { removed?: string }).removed === "include";
     const out = await inClinic(req, async (c, clinic) => {
       const r = await c.query(
@@ -1075,6 +1080,7 @@ export function registerM365Routes(app: FastifyInstance, ctx: M365Context): void
   });
 
   app.get("/v1/clinics/:clinicId/managed-devices", { schema: { querystring: listQuery } }, async (req, reply) => {
+    requireKind(req, "technician", "manager"); // as for identity-accounts: tenant-written names, returned bare
     const withRemoved = (req.query as { removed?: string }).removed === "include";
     const out = await inClinic(req, async (c, clinic) => {
       const r = await c.query(

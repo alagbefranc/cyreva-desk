@@ -3,6 +3,7 @@ import type { FastifyInstance } from "fastify";
 import pg from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.ts";
+import { operatorIsolateBody, operatorOnByDefault } from "./operator-fixture.ts";
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL;
 if (!ADMIN_URL) throw new Error("TEST_DATABASE_URL is required (a superuser connection)");
@@ -47,6 +48,18 @@ function call(token: string, method: "GET" | "POST" | "PUT", url: string, body?:
 
 const act = (token: string, clinicId: string, action: string, targetId: string) =>
   call(token, "POST", `/v1/clinics/${clinicId}/actions`, { action, targetId });
+
+/**
+ * The one action the AI operator can request (ADR 0011): isolating the device
+ * of an alert it is working on. `aiReady` reports a fresh medium decoy alert
+ * from the device and gives the operator a running task for it, and returns
+ * the request to send; `aiIsolate` does both.
+ */
+async function aiReady(clinicId: string, deviceId: string) {
+  const body = await operatorIsolateBody(pool, clinicId, deviceId);
+  return () => call(t.ai, "POST", `/v1/clinics/${clinicId}/actions`, body);
+}
+const aiIsolate = async (clinicId: string, deviceId: string) => (await aiReady(clinicId, deviceId))();
 
 /** Approves the way a real client does: reads the request, then sends back what it saw. */
 async function approve(token: string, clinicId: string, actionId: string, override: object = {}) {
@@ -102,6 +115,22 @@ async function newClinic(name: string): Promise<string> {
   return r[0]!.id;
 }
 
+/**
+ * A wipe the AI operator asked for and that waits for a manager, as the
+ * hosted database may still hold from before ADR 0011. The operator's token
+ * can no longer make such a request (the API and a trigger refuse it), so the
+ * row is written by the database's owner. The kill switch must stop it all the same.
+ */
+async function legacyAiWipe(clinicId: string, deviceId: string): Promise<string> {
+  const r = await q<{ id: string }>(
+    `insert into action_requests (clinic_id, action, target_id, requested_by, requester_id, outcome, reason, params, status)
+     values ($1, 'device.wipe', $2, 'ai_operator', 'ai', 'require_approval', 'made before ADR 0011', '{}', 'pending_approval')
+     returning id`,
+    [clinicId, deviceId],
+  );
+  return r[0]!.id;
+}
+
 const commandStatus = async (requestId: string) =>
   (await q<{ status: string }>("select status from commands where action_request_id = $1", [requestId]))[0]
     ?.status;
@@ -120,6 +149,7 @@ beforeAll(async () => {
   const setup = new pg.Client({ connectionString: url.toString() });
   await setup.connect();
   await migrate(setup);
+  await operatorOnByDefault(setup);
   await setup.end();
   dbUrl = url.toString();
   pool = new pg.Pool({ connectionString: url.toString(), max: 5 });
@@ -212,25 +242,29 @@ describe("clinic scoping", () => {
 
 describe("AI operator actions", () => {
   it("stays in shadow mode until autonomy is granted, then executes", async () => {
-    const dev = await newDevice(clinic.a, "pc-shadow");
-    const shadow = await act(t.ai, clinic.a, "device.restart", dev);
+    const c = await newClinic("Shadow");
+    const dev = await newDevice(c, "pc-shadow");
+    const shadow = await aiIsolate(c, dev);
     expect(shadow.json()).toMatchObject({ outcome: "shadow", status: "not_run" });
     expect(await q("select 1 from commands where target_id = $1", [dev])).toEqual([]);
 
-    expect((await grant(clinic.a, "device.restart")).statusCode).toBe(200);
-    const run = await act(t.ai, clinic.a, "device.restart", dev);
+    expect((await grant(c, "device.isolate")).statusCode).toBe(200);
+    const run = await aiIsolate(c, dev);
     expect(run.statusCode).toBe(201);
     expect(run.json()).toMatchObject({ outcome: "execute", status: "dispatched", tier: 1 });
     const cmds = await q<{ action: string; status: string }>(
       "select action, status from commands where target_id = $1",
       [dev],
     );
-    expect(cmds).toEqual([{ action: "device.restart", status: "queued" }]);
+    expect(cmds).toEqual([{ action: "device.isolate", status: "queued" }]);
   });
 
-  it("denies and records an action that is not in the catalogue", async () => {
-    const r = await act(t.ai, clinic.a, "device.run_shell", "anything");
+  it("denies and records an action that is not in the catalogue; the AI operator cannot even ask", async () => {
+    const r = await act(t.tech, clinic.a, "device.run_shell", "anything");
     expect(r.json()).toMatchObject({ outcome: "deny", status: "not_run" });
+    const ai = await act(t.ai, clinic.a, "device.run_shell", "anything");
+    expect(ai.statusCode).toBe(403);
+    expect(await q("select 1 from action_requests where requested_by = 'ai_operator' and action = 'device.run_shell'")).toEqual([]);
   });
 
   it("cannot grant itself autonomy, flip its kill switch or mint enrolment tokens", async () => {
@@ -248,7 +282,7 @@ describe("AI operator actions", () => {
 describe("tier 3 approval", () => {
   it("waits for the manager, then dispatches exactly once", async () => {
     const dev = await newDevice(clinic.a, "pc-lost");
-    const req = await act(t.ai, clinic.a, "device.wipe", dev);
+    const req = await act(t.tech, clinic.a, "device.wipe", dev);
     expect(req.json()).toMatchObject({ outcome: "require_approval", status: "pending_approval" });
     expect(await q("select 1 from commands where target_id = $1", [dev])).toEqual([]);
     const id: string = req.json().id;
@@ -278,7 +312,7 @@ describe("tier 3 approval", () => {
   });
 
   it("shows the manager the parameters and refuses an approval that does not match them", async () => {
-    const req = await call(t.ai, "POST", `/v1/clinics/${clinic.a}/actions`, {
+    const req = await call(t.tech, "POST", `/v1/clinics/${clinic.a}/actions`, {
       action: "data.delete",
       targetId: clinic.a,
       params: { scope: "all_patient_records" },
@@ -392,24 +426,23 @@ describe("request bodies", () => {
 describe("kill switch", () => {
   it("stops the AI, even for an approved tier 3 action, but not a technician", async () => {
     const dev = await newDevice(clinic.b, "pc-ks");
-    await grant(clinic.b, "device.restart");
-    const wipe = await act(t.ai, clinic.b, "device.wipe", dev);
+    await grant(clinic.b, "device.isolate");
+    const wipeId = await legacyAiWipe(clinic.b, dev);
 
     const on = await call(t.mgrB, "PUT", `/v1/clinics/${clinic.b}/ai-kill-switch`, { on: true });
     expect(on.statusCode).toBe(200);
 
-    expect((await act(t.ai, clinic.b, "device.restart", dev)).json()).toMatchObject({ outcome: "deny" });
-    expect((await approve(t.mgrB, clinic.b, wipe.json().id)).statusCode).toBe(409);
+    expect((await aiIsolate(clinic.b, dev)).json()).toMatchObject({ outcome: "deny" });
+    expect((await approve(t.mgrB, clinic.b, wipeId)).statusCode).toBe(409);
     expect((await act(t.tech, clinic.b, "device.restart", dev)).json()).toMatchObject({ outcome: "execute" });
 
     await call(t.mgrB, "PUT", `/v1/clinics/${clinic.b}/ai-kill-switch`, { on: false });
-    expect((await act(t.ai, clinic.b, "device.restart", dev)).json()).toMatchObject({ outcome: "execute" });
+    expect((await aiIsolate(clinic.b, dev)).json()).toMatchObject({ outcome: "execute" });
   });
 
   it("withdraws AI commands that are still queued, and leaves a technician's alone", async () => {
     const dev = await newDevice(clinic.b, "pc-queued");
-    await grant(clinic.b, "device.lock");
-    const ai = await act(t.ai, clinic.b, "device.lock", dev);
+    const ai = await aiIsolate(clinic.b, dev);
     const tech = await act(t.tech, clinic.b, "device.restart", dev);
     expect(ai.json().status).toBe("dispatched");
 
@@ -432,13 +465,13 @@ describe("kill switch", () => {
         [clinic.a],
       )
     )[0]!.id;
-    await grant(c, "device.restart");
+    await grant(c, "device.isolate");
     const dev = await newDevice(c, "pc-wait");
     // Hold the clinic's decision lock, as a slow in-flight decision would.
     const holder = await pool.connect();
     await holder.query("begin");
     await holder.query("select pg_advisory_xact_lock(hashtextextended($1, 1))", [c]);
-    const waiting = act(t.ai, c, "device.restart", dev);
+    const waiting = aiIsolate(c, dev);
     await new Promise((r) => setTimeout(r, 150));
     const on = await call(t.tech, "PUT", `/v1/clinics/${c}/ai-kill-switch`, { on: true });
     expect(on.statusCode).toBe(200); // the switch itself never waits for the lock
@@ -453,13 +486,14 @@ describe("kill switch under contention", () => {
   // before commit; the switch is turned on meanwhile.
   it("cancels an AI command that was decided while the switch was being turned on", async () => {
     const c = await newClinic("Race-request");
-    await grant(c, "device.restart");
+    await grant(c, "device.isolate");
     const dev = await newDevice(c, "pc-race");
+    const send = await aiReady(c, dev);
     const holder = await side();
     await holder.query("begin");
     await holder.query(AUDIT_LOCK, [c]);
 
-    const ai = act(t.ai, c, "device.restart", dev);
+    const ai = send();
     await waitBlocked(1); // the AI request is at its audit insert
     const on = killSwitch(c, true);
     await waitBlocked(2);
@@ -492,13 +526,12 @@ describe("kill switch under contention", () => {
     const mgr = await issueApiToken(pc, { kind: "manager", userId, clinicId: c });
     pc.release();
     const dev = await newDevice(c, "pc-race-wipe");
-    const wipe = await act(t.ai, c, "device.wipe", dev);
-    expect(wipe.json().status).toBe("pending_approval");
+    const wipeId = await legacyAiWipe(c, dev);
 
     const holder = await side();
     await holder.query("begin");
     await holder.query(AUDIT_LOCK, [c]);
-    const approval = approve(mgr, c, wipe.json().id);
+    const approval = approve(mgr, c, wipeId);
     await waitBlocked(1);
     const on = killSwitch(c, true);
     await waitBlocked(2);
@@ -510,19 +543,20 @@ describe("kill switch under contention", () => {
     expect(await q("select 1 from commands where clinic_id = $1 and status in ('queued', 'sent')", [c])).toEqual(
       [],
     );
-    if (apprRes.statusCode === 200) expect(await commandStatus(wipe.json().id)).toBe("cancelled");
+    if (apprRes.statusCode === 200) expect(await commandStatus(wipeId)).toBe("cancelled");
   });
 
   it("does not let an AI decision use autonomy that is being revoked", async () => {
     const c = await newClinic("Race-autonomy");
-    await grant(c, "device.restart");
+    await grant(c, "device.isolate");
     const dev = await newDevice(c, "pc-race-auto");
+    const send = await aiReady(c, dev);
     const holder = await side();
     await holder.query("begin");
     await holder.query(AUDIT_LOCK, [c]);
-    const revoke = grant(c, "device.restart", false); // deleted the grant, stuck at its audit insert
+    const revoke = grant(c, "device.isolate", false); // deleted the grant, stuck at its audit insert
     await waitBlocked(1);
-    const ai = act(t.ai, c, "device.restart", dev);
+    const ai = send();
     await waitBlocked(2);
     await holder.query("commit");
     expect((await revoke).statusCode).toBe(200);
@@ -533,8 +567,8 @@ describe("kill switch under contention", () => {
   // cancel step needs: the lock order of a device check-in.
   it("stays on when the cancel step collides with another transaction", async () => {
     const c = await newClinic("Collide");
-    await grant(c, "device.restart");
-    const ai = await act(t.ai, c, "device.restart", await newDevice(c, "pc-collide"));
+    await grant(c, "device.isolate");
+    const ai = await aiIsolate(c, await newDevice(c, "pc-collide"));
     const other = await side();
     await other.query("begin");
     await other.query(AUDIT_LOCK, [c]);
@@ -555,8 +589,8 @@ describe("kill switch under contention", () => {
 
   it("retries the cancel step when it loses a deadlock", async () => {
     const c = await newClinic("Deadlock");
-    await grant(c, "device.restart");
-    const ai = await act(t.ai, c, "device.restart", await newDevice(c, "pc-deadlock"));
+    await grant(c, "device.isolate");
+    const ai = await aiIsolate(c, await newDevice(c, "pc-deadlock"));
     const other = await side();
     await other.query("begin");
     await other.query("select 1 from commands where action_request_id = $1 for update", [ai.json().id]);
@@ -580,8 +614,8 @@ describe("kill switch under contention", () => {
 
   it("retries the cancel step when a lock wait times out", { timeout: 20_000 }, async () => {
     const c = await newClinic("Timeout");
-    await grant(c, "device.restart");
-    const ai = await act(t.ai, c, "device.restart", await newDevice(c, "pc-timeout"));
+    await grant(c, "device.isolate");
+    const ai = await aiIsolate(c, await newDevice(c, "pc-timeout"));
     const other = await side();
     await other.query("begin");
     await other.query("select 1 from commands where action_request_id = $1 for update", [ai.json().id]);
@@ -601,8 +635,8 @@ describe("kill switch under contention", () => {
 
   it("turning the switch off sweeps AI commands a failed cancel step left behind", async () => {
     const c = await newClinic("Leftover");
-    await grant(c, "device.restart");
-    const ai = await act(t.ai, c, "device.restart", await newDevice(c, "pc-leftover"));
+    await grant(c, "device.isolate");
+    const ai = await aiIsolate(c, await newDevice(c, "pc-leftover"));
     const tech = await act(t.tech, c, "device.restart", await newDevice(c, "pc-leftover-2"));
     // The state after "on" committed but its cancel step never completed.
     await pool.query("update clinics set ai_kill_switch = true where id = $1", [c]);
@@ -612,7 +646,7 @@ describe("kill switch under contention", () => {
     expect(await commandStatus(tech.json().id)).toBe("queued");
 
     // Off when already off withdraws nothing.
-    const live = await act(t.ai, c, "device.restart", await newDevice(c, "pc-leftover-3"));
+    const live = await aiIsolate(c, await newDevice(c, "pc-leftover-3"));
     expect((await killSwitch(c, false)).json()).toEqual({ on: false, cancelledCommands: 0 });
     expect(await commandStatus(live.json().id)).toBe("queued");
   });
@@ -658,7 +692,7 @@ describe("blast-radius limits", () => {
     const outcomes: string[] = [];
     for (let i = 1; i <= 6; i++) {
       const dev = await newDevice(c, `pc-${i}`);
-      outcomes.push((await act(t.ai, c, "device.isolate", dev)).json().outcome);
+      outcomes.push((await aiIsolate(c, dev)).json().outcome);
     }
     expect(outcomes).toEqual([
       "execute",
@@ -680,37 +714,36 @@ describe("blast-radius limits", () => {
         [clinic.a],
       )
     )[0]!.id;
-    await grant(c, "account.lock");
-    const users = await Promise.all(
-      Array.from({ length: 12 }, (_, i) => newUser(c, `u${i}@race.test`, "staff")),
-    );
+    await grant(c, "device.isolate");
+    const sends: (() => ReturnType<typeof call>)[] = [];
+    for (let i = 0; i < 12; i++) sends.push(await aiReady(c, await newDevice(c, `pc-race-${i}`)));
     // The per-clinic in-flight cap answers some of these with 429; each
     // caller retries until it has a decision, as a real client would.
     const decided = await Promise.all(
-      users.map(async (u) => {
+      sends.map(async (send) => {
         for (;;) {
-          const r = await act(t.ai, c, "account.lock", u);
+          const r = await send();
           if (r.statusCode !== 429) return r.statusCode;
           await new Promise((res) => setTimeout(res, 5));
         }
       }),
     );
-    expect(decided).toEqual(users.map(() => 201));
+    expect(decided).toEqual(sends.map(() => 201));
     const queued = await q("select 1 from commands where clinic_id = $1", [c]);
     expect(queued.length).toBe(5);
   });
 
   it("is not reset by cycling the kill switch", async () => {
     const c = await newClinic("Cycle");
-    await grant(c, "device.restart");
+    await grant(c, "device.isolate");
     const ids: string[] = [];
     for (let i = 1; i <= 5; i++) {
-      const r = await act(t.ai, c, "device.restart", await newDevice(c, `pc-c${i}`));
-      expect(r.json().outcome).toBe("execute");
+      const r = await aiIsolate(c, await newDevice(c, `pc-c${i}`));
+      expect(r.json().outcome).toMatch(/^execute/); // from the third isolation on, pending the manager's confirmation
       ids.push(r.json().id);
     }
     const sixth = await newDevice(c, "pc-c6");
-    expect((await act(t.ai, c, "device.restart", sixth)).json().outcome).toBe("pause_and_escalate");
+    expect((await aiIsolate(c, sixth)).json().outcome).toBe("pause_and_escalate");
     // Two of the commands have already been handed to their devices.
     await pool.query(
       "update commands set status = 'sent', sent_at = now() where action_request_id = any($1::uuid[])",
@@ -720,7 +753,7 @@ describe("blast-radius limits", () => {
     expect((await killSwitch(c, true)).json()).toEqual({ on: true, cancelledCommands: 5 });
     expect((await killSwitch(c, false)).statusCode).toBe(200);
 
-    const after = await act(t.ai, c, "device.restart", sixth);
+    const after = await aiIsolate(c, sixth);
     expect(after.json()).toMatchObject({ outcome: "pause_and_escalate", status: "not_run" });
     expect(await q("select 1 from commands where clinic_id = $1 and status = 'queued'", [c])).toEqual([]);
   });
@@ -830,7 +863,7 @@ describe("command results", () => {
   it("shows no command for an action that was not run, and a simulated result as still dispatched", async () => {
     const c = await newClinic("Results 2");
     const dev = await newDevice(c, "pc-observe");
-    const shadow = (await act(t.ai, c, "device.restart", dev)).json();
+    const shadow = (await aiIsolate(c, dev)).json();
     expect(shadow.status).toBe("not_run");
     expect(await listed(t.tech, c, shadow.id)).toMatchObject({
       status: "not_run",
@@ -862,10 +895,10 @@ describe("command results", () => {
 
   it("an AI action the device has finished still counts towards the blast-radius limit", async () => {
     const c = await newClinic("Finished");
-    await grant(c, "device.restart");
+    await grant(c, "device.isolate");
     for (let i = 1; i <= 5; i++) {
       const dev = await newDevice(c, `pc-f${i}`);
-      expect((await act(t.ai, c, "device.restart", dev)).json().outcome).toBe("execute");
+      expect((await aiIsolate(c, dev)).json().outcome).toMatch(/^execute/);
       const [cmd] = await checkin(dev);
       await checkin(dev, [{ id: cmd, status: i % 2 ? "succeeded" : "failed" }]);
     }
@@ -874,7 +907,7 @@ describe("command results", () => {
       [c],
     );
     expect(statuses.map((r) => r.status)).toEqual(["completed", "failed"]);
-    const sixth = await act(t.ai, c, "device.restart", await newDevice(c, "pc-f6"));
+    const sixth = await aiIsolate(c, await newDevice(c, "pc-f6"));
     expect(sixth.json()).toMatchObject({ outcome: "pause_and_escalate", status: "not_run" });
   });
 });
@@ -897,13 +930,15 @@ describe("enrolment tokens", () => {
 describe("audit trail", () => {
   it("records every decision and the chain verifies for every clinic", async () => {
     const events = await q<{ event: string }>(
-      "select distinct event from audit_log where clinic_id = $1",
-      [clinic.a],
+      "select distinct event from audit_log",
     );
     expect(events.map((e) => e.event)).toEqual(
       expect.arrayContaining(["action.requested", "action.approved", "action.approval_refused", "autonomy.changed"]),
     );
-    const requests = await q<{ n: number }>("select count(*)::int as n from action_requests");
+    // Every request the API decided; the ones a fixture wrote as "made before ADR 0011" never passed through it.
+    const requests = await q<{ n: number }>(
+      "select count(*)::int as n from action_requests where reason <> 'made before ADR 0011'",
+    );
     const audited = await q<{ n: number }>(
       "select count(*)::int as n from audit_log where event = 'action.requested'",
     );
